@@ -39,9 +39,22 @@ public sealed class WinDefStateHuntTestDescriptor : IDisposable
     [DllImport("kernel32.dll")]
     private static extern IntPtr LocalFree(IntPtr memory);
 
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, EntryPoint = "SetNamedSecurityInfoW")]
+    private static extern uint SetNamedSecurityInfo(
+        string name, int objectType, uint securityInfo, IntPtr owner,
+        IntPtr group, IntPtr dacl, IntPtr sacl);
+
     private IntPtr acl;
     private IntPtr sid;
     public IntPtr Descriptor { get; private set; }
+
+    public static void SetFileNullDacl(string path)
+    {
+        // DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION.
+        uint code = SetNamedSecurityInfo(path, 1, 0x80000004u,
+            IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+        if (code != 0) throw new Win32Exception(checked((int)code));
+    }
 
     public WinDefStateHuntTestDescriptor(string state)
     {
@@ -102,6 +115,24 @@ public sealed class WinDefStateHuntTestDescriptor : IDisposable
                 $fixture.Dispose()
             }
         }
+    }
+
+    It 'reports a disposable file with a real null DACL as a potential exposure' {
+        $root = Join-Path $TestDrive 'hunt-null-file'
+        $null = [IO.Directory]::CreateDirectory($root)
+        $path = Join-Path $root 'null-dacl.txt'
+        [IO.File]::WriteAllText($path, 'fixture')
+        [WinDefStateHuntTestDescriptor]::SetFileNullDacl($path)
+
+        $report = Get-WinDefStateHuntReport -Categories @('File') -FileRoots @($root) `
+            -DepthLimit 1 -ObjectLimit 10 -ErrorSampleLimit 5
+
+        $section = @($report.Sections | Where-Object Id -eq 'File')[0]
+        $section.NullDacl | Should -Be 1
+        $section.Unknown | Should -Be 0
+        $finding = @($report.Findings | Where-Object Name -eq $path)[0]
+        $finding.DaclState | Should -Be 'Null'
+        $finding.Classification | Should -Be 'PotentialExposure'
     }
 
     It 'stops file traversal at the candidate cap and reports partial coverage' {
