@@ -72,6 +72,18 @@ if ($huntParseErrors.Count -gt 0) {
 if (-not (Test-Path -LiteralPath $huntNativePath -PathType Leaf)) {
     throw 'The Hunt native helper is missing.'
 }
+$taskActionsPath = Join-Path $repositoryRoot 'WinDefState.Hunt.TaskActions.ps1'
+$taskActionsNativePath = Join-Path $repositoryRoot 'WinDefState.Hunt.TaskActions.Native.cs'
+$taskActionTokens = $null
+$taskActionParseErrors = $null
+[void][System.Management.Automation.Language.Parser]::ParseFile(
+    $taskActionsPath, [ref]$taskActionTokens, [ref]$taskActionParseErrors)
+if ($taskActionParseErrors.Count -gt 0) {
+    throw ($taskActionParseErrors.Message -join [Environment]::NewLine)
+}
+if (-not (Test-Path -LiteralPath $taskActionsNativePath -PathType Leaf)) {
+    throw 'The Hunt task-action native helper is missing.'
+}
 $releaseBuilderText = Get-Content -LiteralPath $releaseBuilderPath -Raw
 $windowsSnapshotText = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'WindowsSnapshot.ps1') -Raw
 $engineRegionNames = @(

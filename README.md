@@ -107,7 +107,9 @@ Compare the saved files:
 ```
 
 Run the separate vulnerability hunt. Keep `WinDefState.Hunt.Native.cs` next to
-the script:
+the script. The opt-in task-action checks also need
+`WinDefState.Hunt.TaskActions.ps1` and
+`WinDefState.Hunt.TaskActions.Native.cs` beside it:
 
 ```powershell
 .\WinDefState.Hunt.ps1 -OutputPath .\hunt.json
@@ -116,12 +118,14 @@ the script:
 The hunt records exact null, absent, empty, and populated DACL states, plus
 standard-user service-control grants, access failures, and scan limits. A
 finding is a lead for impact validation, not proof of an exploitable
-vulnerability. See the [Hunt guide](docs/HUNT.md).
+vulnerability. Its separate task-action views can inventory LocalSystem Exec
+paths as SYSTEM and test exact file-content write access from a standard Medium
+token. See the [Hunt guide](docs/HUNT.md).
 
 ## Documentation
 
 - [Inspection guide](docs/INSPECTION.md) — coverage, comparisons, and limitations
-- [Hunt guide](docs/HUNT.md) — DACL and service-control scans, coverage, and limits
+- [Hunt guide](docs/HUNT.md) — DACL, service, and task-action scans, coverage, and limits
 - [State reference](docs/STATE.md) — saved files, recovery, and provider caveats
 - [Development](docs/DEVELOPMENT.md) — tests and release builds
 - [Architecture](docs/ARCHITECTURE.md) — implementation and compatibility contracts

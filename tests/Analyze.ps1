@@ -13,6 +13,7 @@ $scriptPaths = @(
     Join-Path $repositoryRoot 'WinDefState.Environment.ps1'
     Join-Path $repositoryRoot 'WinDefState.Inspect.Gui.ps1'
     Join-Path $repositoryRoot 'WinDefState.Hunt.ps1'
+    Join-Path $repositoryRoot 'WinDefState.Hunt.TaskActions.ps1'
     Join-Path $repositoryRoot 'build/Build-Release.ps1'
     Join-Path $repositoryRoot 'tests/WindowsSnapshot.ps1'
     Join-Path $repositoryRoot 'tests/InspectionGui.ps1'

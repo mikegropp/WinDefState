@@ -5,7 +5,9 @@ It produces a versioned JSON report of exact DACL states, selected current-user
 service-control rights, and coverage. It does
 not change the environment baseline or the protection-state restore journal.
 Keep `WinDefState.Hunt.Native.cs` beside the script; Windows PowerShell compiles
-this source in memory with `Add-Type` when the scan starts.
+this source in memory with `Add-Type` when the scan starts. The optional task
+categories also require `WinDefState.Hunt.TaskActions.ps1` and
+`WinDefState.Hunt.TaskActions.Native.cs` beside it.
 
 Run in native 64-bit Windows PowerShell 5.1. Elevation improves DACL coverage,
 but the service-control check needs a standard-user Medium token. Use separate
@@ -30,6 +32,21 @@ The check only opens and closes service handles; it does not change services:
 .\WinDefState.Hunt.ps1 -Category ServiceControl -OutputPath .\service-rights.json
 ```
 
+For a task-action file exposure check, use two separate runs. First, run the
+inventory **as LocalSystem** and save its report to a SYSTEM-owned JSON file in
+a SYSTEM/Administrators-owned local directory that a standard user cannot
+modify. Then run the file-rights check as a genuine standard-user Medium user:
+
+```powershell
+.\WinDefState.Hunt.ps1 -Category TaskActionInventory -OutputPath 'C:\ProgramData\WDSHuntProtected\task-inventory.json'
+.\WinDefState.Hunt.ps1 -Category TaskActionWrite -TaskInventoryPath 'C:\ProgramData\WDSHuntProtected\task-inventory.json' -OutputPath .\task-action-rights.json
+```
+
+The inventory command does not create its directory or change its ACL. Create
+the protected destination during your own lab setup. It refuses to overwrite an
+existing report. The second command rejects a user-owned or writable inventory
+instead of treating its task-to-file associations as trusted.
+
 To scan an application directory or registry subtree more deeply:
 
 ```powershell
@@ -42,8 +59,10 @@ UTF-8 JSON and refuses to overwrite an existing file. `-IncludeEmptyDacl` adds
 empty-DACL observations to `Findings`; by default, only null and absent DACLs
 appear there. `-MaxErrorSamples` caps example errors, while counters retain the
 full number of failures. `-MaxObjectsPerCategory` and `-MaxDepth` bound the scan.
-`ServiceControl` is part of the default category set. With another caller
-context, its section is `NotApplicable` and records the reason.
+`ServiceControl` is part of the default category set. The two task categories
+are opt-in because they require different caller contexts and a protected
+inventory handoff. With another caller context, their section is
+`NotApplicable` and records the reason.
 
 For a concise console view:
 
@@ -61,6 +80,8 @@ $hunt.Findings | Format-Table ObjectType,Name,DaclState,AccessRight -Wrap
 | Share | Local SMB shares in the level-502 scope from `NetShareEnum`, including each returned share security descriptor |
 | Service | SCM Win32 services from `Get-Service` and device-driver services from `ServiceController.GetDevices()`, deduplicated by service name; `QueryServiceObjectSecurity` |
 | ServiceControl | The same service/driver name families; exact `OpenServiceW` probes for `SERVICE_CHANGE_CONFIG`, `WRITE_DAC`, and `WRITE_OWNER`, plus `QueryServiceConfigW` metadata |
+| TaskActionInventory | Local Task Scheduler COM folders recursively; `GetTasks(1)` includes hidden tasks. Records only eligible, enabled LocalSystem Exec action paths and XML hashes, without arguments |
+| TaskActionWrite | Reads a protected same-host SYSTEM inventory; a genuine standard Medium user makes an exact `CreateFileW(FILE_WRITE_DATA)` open/close for each eligible action file |
 | File | Selected directories and files; `GetNamedSecurityInfo` |
 | Registry | Selected local key subtrees; `RegOpenKeyEx` and `GetSecurityInfo` |
 
@@ -116,6 +137,41 @@ service names with at least one unavailable right or configuration result.
 The exact service rights and configuration APIs are documented by Microsoft in
 [Service Security and Access Rights](https://learn.microsoft.com/en-us/windows/win32/services/service-security-and-access-rights)
 and [`QueryServiceConfigW`](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-queryserviceconfigw).
+
+`TaskActionInventory` runs only as LocalSystem and visits at most
+`MaxObjectsPerCategory` tasks and the
+same number of folders. It includes hidden tasks, but folder/task COM errors
+and task DACLs can still limit coverage. Each task is limited to 64 actions
+and 1 MiB of registered XML for hashing; larger entries remain Unknown. The
+total retained action count is capped by `MaxObjectsPerCategory`. It retains
+task path, action index,
+the enabled LocalSystem principal, path, trigger count, and SHA-256 of registered
+task XML. It does not retain full XML or action arguments. Non-SYSTEM,
+disabled, non-Exec, and unsupported paths are counted `OutOfScope`. This first
+file check accepts only an existing drive-rooted local fixed-drive `.exe` or
+`.com` with no variables, quotes, reparse points, or ambiguous segments.
+
+`TaskActionWrite` requires a genuine standard-user Medium token and a
+SYSTEM-owned JSON inventory in a protected local directory. It checks exact
+write, append, delete and security-control access to the inventory file, and
+replacement/control rights on path ancestors, before and after reading it. The
+JSON input is capped at 8 MiB. A
+failed check is `Unavailable`, not evidence that task action files are safe.
+It validates same-host report identity and records the inventory SHA-256.
+Each action file is opened with exactly `FILE_WRITE_DATA`, permissive sharing,
+and `OPEN_EXISTING`, then closed without writing. A granted handle is
+`PotentialExposure`; access denied is `RightsDenied`; a missing file,
+sharing error, path mismatch, or another error is `Unknown`. The scanner
+does not start, register, change, or delete a task.
+
+The two views are non-atomic. A candidate must be rechecked through a
+privileged read-only Scheduler query to confirm that the same task still has
+the same principal, action index, path, and XML hash. Even a confirmed write
+right does not prove a trigger will run, a binary will be replaced, or code
+will execute. Interpreter arguments, service DLLs, COM handlers, directory
+replacement, disabled tasks, and non-SYSTEM accounts are outside this first
+check. The inventory protection check is a point-in-time guard; path and ACL
+races remain possible.
 
 The pipe check connects and immediately closes a client handle without sending
 data. Servers may observe that connection. Only one available instance per

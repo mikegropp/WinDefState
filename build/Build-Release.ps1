@@ -80,7 +80,12 @@ $looseEnginePath = Join-Path $fullOutputPath 'WinDefState.ps1'
 $looseGuiPath = Join-Path $fullOutputPath 'WinDefState.Gui.ps1'
 $inspectionFiles = @('WinDefState.Health.ps1', 'WinDefState.Environment.ps1', 'WinDefState.Inspect.Gui.ps1')
 $inspectionTargets = @($inspectionFiles | ForEach-Object { Join-Path $fullOutputPath $_ })
-$huntFiles = @('WinDefState.Hunt.ps1', 'WinDefState.Hunt.Native.cs')
+$huntFiles = @(
+    'WinDefState.Hunt.ps1'
+    'WinDefState.Hunt.Native.cs'
+    'WinDefState.Hunt.TaskActions.ps1'
+    'WinDefState.Hunt.TaskActions.Native.cs'
+)
 $huntTargets = @($huntFiles | ForEach-Object { Join-Path $fullOutputPath $_ })
 $sourceRelativePaths = @('WinDefState.ps1', 'WinDefState.Gui.ps1', 'README.md', 'docs/ARCHITECTURE.md', 'docs/INSPECTION.md', 'docs/HUNT.md', 'docs/STATE.md', 'docs/DEVELOPMENT.md', 'docs/LAPS-INVENTORY.md', 'docs/TIME-SYNC-INVENTORY.md', 'docs/inspection-dashboard.png') + $inspectionFiles + $huntFiles
 
