@@ -552,8 +552,8 @@ namespace WinDefState.Hunt
                 string elevationName = elevation == 1 ? "Default" :
                     elevation == 2 ? "Full" : elevation == 3 ? "Limited" : "Unknown";
                 string integrityName = integrity < 0x1000 ? "Untrusted" :
-                    integrity < 0x2000 ? "Low" : integrity < 0x3000 ? "Medium" :
-                    integrity < 0x4000 ? "High" : "System";
+                    integrity < 0x2000 ? "Low" : integrity == 0x2100 ? "MediumPlus" :
+                    integrity < 0x3000 ? "Medium" : integrity < 0x4000 ? "High" : "System";
                 bool isSystem = identity.User.Value == "S-1-5-18";
                 return new HuntCallerContext {
                     Sid = identity.User.Value,
@@ -564,7 +564,7 @@ namespace WinDefState.Hunt
                     IsAdministrator = admin,
                     IsAppContainer = appContainer,
                     IsServiceLogon = serviceLogon,
-                    IsStandardMediumUser = integrityName == "Medium" &&
+                    IsStandardMediumUser = integrity == 0x2000 &&
                         elevation == 1 && !admin && !isSystem && !appContainer && !serviceLogon
                 };
             }

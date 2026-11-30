@@ -2,10 +2,12 @@
 
 `WinDefState.Hunt.ps1` is a separate, read-only local security exposure scan.
 It produces a versioned JSON report of exact DACL states, selected current-user
-service-control and service-image write rights, and coverage. It does
+service and task-action file rights, and coverage. It does
 not change the environment baseline or the protection-state restore journal.
 Keep `WinDefState.Hunt.Native.cs` beside the script; Windows PowerShell compiles
-this source in memory with `Add-Type` when the scan starts.
+this source in memory with `Add-Type` when the scan starts. The optional task
+categories also require `WinDefState.Hunt.TaskActions.ps1` and
+`WinDefState.Hunt.TaskActions.Native.cs` beside it.
 
 Run in native 64-bit Windows PowerShell 5.1. Elevation improves DACL coverage,
 but the service-control check needs a standard-user Medium token. Use separate
@@ -45,6 +47,21 @@ configured image path, service name and account, caller token, exact right,
 and coverage gaps. A successful handle open is a potential exposure that needs
 an impact check.
 
+For a task-action file exposure check, use two separate runs. First, run the
+inventory **as LocalSystem** and save its report to a SYSTEM-owned JSON file in
+a SYSTEM/Administrators-owned local directory that a standard user cannot
+modify. Then run the file-rights check as a genuine standard-user Medium user:
+
+```powershell
+.\WinDefState.Hunt.ps1 -Category TaskActionInventory -OutputPath 'C:\ProgramData\WDSHuntProtected\task-inventory.json'
+.\WinDefState.Hunt.ps1 -Category TaskActionWrite -TaskInventoryPath 'C:\ProgramData\WDSHuntProtected\task-inventory.json' -OutputPath .\task-action-rights.json
+```
+
+The inventory command does not create its directory or change its ACL. Create
+the protected destination during your own lab setup. It refuses to overwrite an
+existing report. The second command rejects a user-owned or writable inventory
+instead of treating its task-to-file associations as trusted.
+
 To scan an application directory or registry subtree more deeply:
 
 ```powershell
@@ -57,9 +74,10 @@ UTF-8 JSON and refuses to overwrite an existing file. `-IncludeEmptyDacl` adds
 empty-DACL observations to `Findings`; by default, only null and absent DACLs
 appear there. `-MaxErrorSamples` caps example errors, while counters retain the
 full number of failures. `-MaxObjectsPerCategory` and `-MaxDepth` bound the scan.
-`ServiceControl` is part of the default category set; `ServiceImageWrite`
-requires an explicit `-Category` selection. With another caller context, either
-section is `NotApplicable` and records the reason. The Hunt report schema is
+`ServiceControl` is part of the default category set. `ServiceImageWrite` and
+both task categories are opt-in. The task categories require different caller
+contexts and a protected inventory handoff. With another caller context, their
+sections are `NotApplicable` and record the reason. The Hunt report schema is
 version 3.
 
 For a concise console view:
@@ -79,6 +97,8 @@ $hunt.Findings | Format-Table ObjectType,Name,DaclState,AccessRight -Wrap
 | Service | SCM Win32 services from `Get-Service` and device-driver services from `ServiceController.GetDevices()`, deduplicated by service name; `QueryServiceObjectSecurity` |
 | ServiceControl | The same service/driver name families; exact `OpenServiceW` probes for `SERVICE_CHANGE_CONFIG`, `WRITE_DAC`, and `WRITE_OWNER`, plus `QueryServiceConfigW` metadata |
 | ServiceImageWrite | Returned service/driver names, filtered to auto/demand LocalSystem Win32 services; `QueryServiceConfigW` image and account, then an exact `CreateFileW(FILE_WRITE_DATA)` open/close of an unambiguous local EXE path |
+| TaskActionInventory | Local Task Scheduler COM folders recursively; `GetTasks(1)` includes hidden tasks. Records only eligible, enabled LocalSystem Exec action paths and XML hashes, without arguments |
+| TaskActionWrite | Reads a protected same-host SYSTEM inventory; a genuine standard Medium user makes an exact `CreateFileW(FILE_WRITE_DATA)` open/close for each eligible action file |
 | File | Selected directories and files; `GetNamedSecurityInfo` |
 | Registry | Selected local key subtrees; `RegOpenKeyEx` and `GetSecurityInfo` |
 
@@ -159,6 +179,53 @@ The rights and service path semantics are documented by Microsoft in
 [`CreateFileW`](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew),
 [file access constants](https://learn.microsoft.com/en-us/windows/win32/fileio/file-access-rights-constants), and
 [`QUERY_SERVICE_CONFIGW`](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/ns-winsvc-query_service_configw).
+
+`TaskActionInventory` runs only as LocalSystem and processes at most
+`MaxObjectsPerCategory` tasks and the same number of folders. It includes hidden
+tasks, but folder/task COM errors and task DACLs can still limit coverage. Each
+processed task is limited to 64 actions and retains a hash only when its
+registered XML is at most 1 MiB; larger entries remain Unknown. The total
+retained action count is capped by `MaxObjectsPerCategory`. Task Scheduler COM
+may materialize the entire task collection of a folder or an entire task XML
+string before these limits apply, so they do not cap all memory or call time.
+The report retains
+task path, action index,
+the enabled LocalSystem principal, path, trigger count, and SHA-256 of registered
+task XML. It does not retain full XML or action arguments. Non-SYSTEM,
+disabled, non-Exec, and unsupported paths are counted `OutOfScope`. The path
+parser accepts only a drive-rooted local `.exe` or `.com` with no variables,
+quotes, or ambiguous segments. The later file check requires an existing file
+on a fixed local volume and rejects reparse points.
+
+`TaskActionWrite` requires a genuine standard-user Medium token and a
+SYSTEM-owned JSON inventory in a protected local directory. It checks exact
+write, append, delete and security-control access to the inventory file, and
+replacement/control rights on path ancestors, before and after reading it. The
+JSON input is capped at 8 MiB. A
+failed check is `Unavailable`, not evidence that task action files are safe.
+It validates same-host report identity and records the inventory SHA-256.
+Each action file is opened with exactly `FILE_WRITE_DATA`, permissive sharing,
+and `OPEN_EXISTING`, then closed without writing. A granted handle is
+`PotentialExposure`; access denied is `RightsDenied`; a missing file,
+sharing error, opened-path mismatch, or another error is `Unknown`. The opened
+path check preserves valid 8.3 spellings; reparse-point checks are separate.
+The scanner
+does not start, register, change, or delete a task.
+
+The two views are non-atomic. A candidate must be rechecked through a
+privileged read-only Scheduler query to confirm that the same task still has
+the same principal, action index, path, and XML hash. Even a confirmed write
+right does not prove a trigger will run, a binary will be replaced, or code
+will execute. Interpreter arguments, service DLLs, COM handlers, directory
+replacement, disabled tasks, and non-SYSTEM accounts are outside this first
+check. DOS drive mappings can differ between SYSTEM and the Medium caller;
+confirm that both contexts resolve the action to the same file before claiming
+impact. The inventory protection check is a point-in-time guard; path and ACL
+races remain possible.
+
+The standard-user exact-right sections require integrity RID `0x2000`.
+Medium Plus (`0x2100`) is reported separately and is not scored as an ordinary
+Medium user.
 
 The pipe check connects and immediately closes a client handle without sending
 data. Servers may observe that connection. Only one available instance per

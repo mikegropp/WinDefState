@@ -366,4 +366,61 @@ public sealed class WinDefStateHuntTestDescriptor : IDisposable
         $section.LimitReached | Should -BeFalse
         $section.Status | Should -Be 'Complete'
     }
+
+    It 'rejects ambiguous task Exec paths before any file-handle probe' {
+        $report = Get-WinDefStateHuntReport -Categories @('TaskActionInventory') -ObjectLimit 1
+        $report.SchemaVersion | Should -Be 3
+        [WinDefState.Hunt.TaskActionFileProbe]::Resolve('C:\Program Files\Tool\runner.exe').State | Should -Be 'Resolved'
+        [WinDefState.Hunt.TaskActionFileProbe]::Resolve('C:\Program Files\Tool\runner.com').State | Should -Be 'Resolved'
+        foreach ($path in @(
+            'runner.exe',
+            'C:\Program Files\Tool\..\runner.exe',
+            '%ProgramFiles%\Tool\runner.exe',
+            'C:\Tool\runner.exe:stream',
+            '"C:\Tool\runner.exe"',
+            '\\server\share\runner.exe'
+        )) {
+            [WinDefState.Hunt.TaskActionFileProbe]::Resolve($path).State | Should -Be 'Unknown'
+        }
+    }
+
+    It 'does not trust an inventory writable by the current caller' {
+        $null = Get-WinDefStateHuntReport -Categories @('TaskActionInventory') -ObjectLimit 1
+        $path = Join-Path $TestDrive 'untrusted-task-inventory.json'
+        [IO.File]::WriteAllText($path, '{}')
+        $result = [WinDefState.Hunt.TaskActionFileProbe]::CheckProtectedInventory($path)
+        $result.State | Should -Be 'Unknown'
+    }
+
+    It 'fails closed when a task-write scan has no protected inventory' {
+        $caller = Get-HuntCallerContext
+        $report = Get-WinDefStateHuntReport -Categories @('TaskActionWrite') -ObjectLimit 2
+        $section = @($report.Sections | Where-Object Id -eq 'TaskActionWrite')[0]
+        $section.Findings.Count | Should -Be 0
+        if ($caller.IsStandardMediumUser) {
+            $section.Status | Should -Be 'Unavailable'
+        } else {
+            $section.Status | Should -Be 'NotApplicable'
+        }
+    }
+
+    It 'uses recursive Scheduler COM enumeration with bounded returned task data' {
+        $caller = Get-HuntCallerContext
+        $report = Get-WinDefStateHuntReport -Categories @('TaskActionInventory') -ObjectLimit 100
+        $section = @($report.Sections | Where-Object Id -eq 'TaskActionInventory')[0]
+        if ($caller.Sid -eq 'S-1-5-18') {
+            $section.Status | Should -Not -Be 'Unavailable'
+            $section.TaskFoldersVisited | Should -BeGreaterThan 0
+            ($section.Candidates -le 100) | Should -BeTrue
+            foreach ($action in @($section.TaskActions)) {
+                $action.PrincipalSid | Should -Be 'S-1-5-18'
+                $action.ActionIndex | Should -BeGreaterThan 0
+                $action.TaskXmlSha256 | Should -Match '^[0-9a-f]{64}$'
+                $action.PSObject.Properties.Name | Should -Not -Contain 'Arguments'
+            }
+        } else {
+            $section.Status | Should -Be 'NotApplicable'
+            $section.TaskActions.Count | Should -Be 0
+        }
+    }
 }

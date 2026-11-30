@@ -10,7 +10,7 @@ WinDefState keeps three stable, elevated entry points:
 
 The JSON snapshot is the source of truth. Reports and the WPF interface are views over that state; they must never invent a baseline or weaken restore verification.
 
-`WinDefState.Hunt.ps1` is a separate read-only exposure scanner. Its versioned `WinDefState.Hunt` JSON is neither an environment baseline nor a restore snapshot. The native helper reads security descriptors and tests exact service access by opening and closing handles; it has no setter imports. Findings stay separate from protection-state mutation and journaling.
+`WinDefState.Hunt.ps1` is a separate read-only exposure scanner. Its versioned `WinDefState.Hunt` JSON is neither an environment baseline nor a restore snapshot. The native helper reads security descriptors and tests exact service access by opening and closing handles; it has no setter imports. The optional task-action helpers inventory Scheduler COM metadata as SYSTEM and test exact file-handle rights under a separate Medium token through a protected report; they do not run tasks or write files. Findings stay separate from protection-state mutation and journaling.
 
 The default state root is the machine-wide `%ProgramData%\WinDefState` directory, not the script directory. This keeps journals and snapshots stable when the single-file distribution is downloaded into commit-specific or temporary folders; `-StateRoot` remains the explicit override.
 
