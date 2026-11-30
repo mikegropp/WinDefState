@@ -217,7 +217,7 @@ function Invoke-HuntRegistry {
                         $children = @($children | Select-Object -First $remaining)
                     }
                     foreach ($child in $children) {
-                        $subkey = "$($entry.Subkey)\$child"
+                        $subkey = if ($entry.Subkey) { "$($entry.Subkey)\$child" } else { $child }
                         $stack.Push([pscustomobject]@{ Hive = $entry.Hive; Subkey = $subkey; Depth = $entry.Depth + 1 })
                     }
                 } catch {
@@ -253,16 +253,23 @@ function Invoke-HuntPipes {
 
 function Invoke-HuntServices {
     param($Section, [int]$Limit, [int]$SampleLimit, [bool]$IncludeEmpty)
-    try { $services = @(Get-Service -ErrorAction Stop | Sort-Object Name) }
+    try {
+        $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($service in @(Get-Service -ErrorAction Stop)) { $null = $names.Add($service.ServiceName) }
+        foreach ($device in @([System.ServiceProcess.ServiceController]::GetDevices())) {
+            $null = $names.Add($device.ServiceName)
+        }
+        $services = @($names | Sort-Object)
+    }
     catch {
-        Add-HuntError $Section 'SCM services' $_.Exception.Message -Enumeration -SampleLimit $SampleLimit
+        Add-HuntError $Section 'SCM services and drivers' $_.Exception.Message -Enumeration -SampleLimit $SampleLimit
         $Section.Status = 'Unavailable'
         return
     }
-    foreach ($service in $services) {
+    foreach ($name in $services) {
         if (Stop-HuntAtLimit $Section $Limit) { break }
         $Section.Candidates++
-        Add-HuntResult $Section ([WinDefState.Hunt.DaclProbe]::QueryService($service.Name)) $SampleLimit $IncludeEmpty
+        Add-HuntResult $Section ([WinDefState.Hunt.DaclProbe]::QueryService($name)) $SampleLimit $IncludeEmpty
     }
 }
 
@@ -343,6 +350,7 @@ function Get-WinDefStateHuntReport {
             Categories = @($Categories)
             FileRoots = if ('File' -in $Categories) { @($FileRoots) } else { @() }
             RegistryRoots = if ('Registry' -in $Categories) { @($RegistryRoots) } else { @() }
+            ServiceKinds = if ('Service' -in $Categories) { @('Win32Service', 'DeviceDriver') } else { @() }
             MaxDepth = $DepthLimit
             MaxObjectsPerCategory = $ObjectLimit
             IncludesEmptyDaclObservations = $IncludeEmpty

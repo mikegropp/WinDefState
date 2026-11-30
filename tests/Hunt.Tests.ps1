@@ -187,6 +187,31 @@ public sealed class WinDefStateHuntTestDescriptor : IDisposable
         }
     }
 
+    It 'traverses a registry hive root without prefixing child names with a separator' {
+        $section = New-HuntSection Registry
+        Invoke-HuntRegistry -Section $section -Roots @('HKCU:\') -DepthLimit 1 `
+            -Limit 4 -SampleLimit 5 -IncludeEmpty $false
+
+        $section.Candidates | Should -Be 4
+        $section.Inspected | Should -BeGreaterThan 1
+        @($section.ErrorSamples | Where-Object { $_.Name -match '^HKCU\\\\' }).Count | Should -Be 0
+    }
+
+    It 'includes device-driver service objects in the SCM scan' {
+        $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($service in @(Get-Service)) { $null = $names.Add($service.ServiceName) }
+        $devices = @([System.ServiceProcess.ServiceController]::GetDevices())
+        $devices.Count | Should -BeGreaterThan 0
+        foreach ($device in $devices) { $null = $names.Add($device.ServiceName) }
+
+        $section = New-HuntSection Service
+        Invoke-HuntServices -Section $section -Limit 10000 -SampleLimit 5 -IncludeEmpty $false
+
+        $section.Status | Should -Not -Be 'Unavailable'
+        $section.Candidates | Should -Be $names.Count
+        $section.Enumerated | Should -Be $names.Count
+    }
+
     It 'stops file traversal at the candidate cap and reports partial coverage' {
         $root = Join-Path $TestDrive 'hunt-budget'
         $null = [IO.Directory]::CreateDirectory($root)

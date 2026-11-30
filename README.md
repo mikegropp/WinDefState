@@ -7,7 +7,7 @@ Capture a Windows environment before testing and compare it afterward.
 - Windows security health and version support
 - JSON baselines, before/after comparisons, and HTML reports
 - A separate, bounded exposure scan for null and absent DACLs on local pipes,
-  shares, services, files, and registry keys
+  shares, services and drivers, files, and registry keys
 
 ![WinDefState environment inventory](docs/inspection-dashboard.png)
 

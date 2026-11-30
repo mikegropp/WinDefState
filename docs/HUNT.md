@@ -46,7 +46,7 @@ $hunt.Findings | Format-Table ObjectType,Name,DaclState -Wrap
 | --- | --- |
 | Pipe | Current names from NPFS `NtQueryDirectoryFile`; one `READ_CONTROL` client open and `GetSecurityInfo` per name |
 | Share | Local SMB shares in the level-502 scope from `NetShareEnum`, including each returned share security descriptor |
-| Service | SCM services returned by `Get-Service`; `QueryServiceObjectSecurity` |
+| Service | SCM Win32 services from `Get-Service` and device-driver services from `ServiceController.GetDevices()`, deduplicated by service name; `QueryServiceObjectSecurity` |
 | File | Selected directories and files; `GetNamedSecurityInfo` |
 | Registry | Selected local key subtrees; `RegOpenKeyEx` and `GetSecurityInfo` |
 
@@ -56,6 +56,8 @@ Program Files (including x86 where present). Default registry roots are
 `HKCU:\SOFTWARE`. The default depth is two levels below each root. Reparse
 points are skipped to avoid following links into unrelated trees; the skipped
 count is reported. A custom root replaces the defaults for its category.
+The report's `Scope.ServiceKinds` records the Win32-service and device-driver
+families when the Service category is selected.
 
 ## Interpreting the result
 
