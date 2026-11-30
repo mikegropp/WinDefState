@@ -1,0 +1,134 @@
+$isWindowsHost = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
+
+Describe 'WinDefState Hunt DACL detection and scan bounds' -Skip:(-not $isWindowsHost) {
+    BeforeAll {
+        . (Join-Path (Split-Path -Parent $PSScriptRoot) 'WinDefState.Hunt.ps1')
+        Initialize-HuntNative
+
+        # These descriptors exist only in unmanaged test memory. No object ACL is changed.
+        Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+
+public sealed class WinDefStateHuntTestDescriptor : IDisposable
+{
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool InitializeSecurityDescriptor(IntPtr descriptor, uint revision);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetSecurityDescriptorDacl(
+        IntPtr descriptor, [MarshalAs(UnmanagedType.Bool)] bool present,
+        IntPtr dacl, [MarshalAs(UnmanagedType.Bool)] bool defaulted);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool InitializeAcl(IntPtr acl, uint length, uint revision);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool AddAccessAllowedAce(
+        IntPtr acl, uint revision, uint accessMask, IntPtr sid);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, EntryPoint = "ConvertStringSidToSidW", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ConvertStringSidToSid(string sid, out IntPtr result);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr LocalFree(IntPtr memory);
+
+    private IntPtr acl;
+    private IntPtr sid;
+    public IntPtr Descriptor { get; private set; }
+
+    public WinDefStateHuntTestDescriptor(string state)
+    {
+        try {
+            Descriptor = Marshal.AllocHGlobal(64); // Larger than the absolute descriptor on x64.
+            if (!InitializeSecurityDescriptor(Descriptor, 1)) Fail();
+            if (state == "Absent") return;
+            if (state == "Null") {
+                if (!SetSecurityDescriptorDacl(Descriptor, true, IntPtr.Zero, false)) Fail();
+                return;
+            }
+            if (state != "Empty" && state != "Populated")
+                throw new ArgumentException("Unsupported fixture state: " + state);
+            acl = Marshal.AllocHGlobal(128);
+            if (!InitializeAcl(acl, 128, 2)) Fail();
+            if (state == "Populated") {
+                if (!ConvertStringSidToSid("S-1-1-0", out sid)) Fail();
+                if (!AddAccessAllowedAce(acl, 2, 1, sid)) Fail();
+            }
+            if (!SetSecurityDescriptorDacl(Descriptor, true, acl, false)) Fail();
+        } catch {
+            Dispose();
+            throw;
+        }
+    }
+
+    private static void Fail()
+    {
+        throw new Win32Exception(Marshal.GetLastWin32Error());
+    }
+
+    public void Dispose()
+    {
+        if (sid != IntPtr.Zero) { LocalFree(sid); sid = IntPtr.Zero; }
+        if (acl != IntPtr.Zero) { Marshal.FreeHGlobal(acl); acl = IntPtr.Zero; }
+        if (Descriptor != IntPtr.Zero) {
+            Marshal.FreeHGlobal(Descriptor);
+            Descriptor = IntPtr.Zero;
+        }
+    }
+}
+'@ -ErrorAction Stop
+    }
+
+    It 'distinguishes absent, null, empty, and populated DACLs using Win32 descriptors' {
+        $binding = [Reflection.BindingFlags]::NonPublic -bor [Reflection.BindingFlags]::Static
+        $classify = [WinDefState.Hunt.DaclProbe].GetMethod('Classify', $binding)
+        $classify | Should -Not -BeNullOrEmpty
+
+        foreach ($state in @('Absent', 'Null', 'Empty', 'Populated')) {
+            $fixture = [WinDefStateHuntTestDescriptor]::new($state)
+            try {
+                $result = $classify.Invoke($null, @('fixture', $fixture.Descriptor))
+                $result.State | Should -Be $state
+                if ($state -eq 'Empty') { $result.AceCount | Should -Be 0 }
+                if ($state -eq 'Populated') { $result.AceCount | Should -Be 1 }
+            } finally {
+                $fixture.Dispose()
+            }
+        }
+    }
+
+    It 'stops file traversal at the candidate cap and reports partial coverage' {
+        $root = Join-Path $TestDrive 'hunt-budget'
+        $null = [IO.Directory]::CreateDirectory($root)
+        foreach ($number in 1..5) {
+            [IO.File]::WriteAllText((Join-Path $root ("item$number.txt")), 'test')
+        }
+        $section = New-HuntSection File
+        Invoke-HuntFiles -Section $section -Roots @($root) -DepthLimit 1 `
+            -Limit 3 -SampleLimit 5 -IncludeEmpty $false
+
+        ($section.Candidates -le 3) | Should -BeTrue
+        ($section.Enumerated -le $section.Candidates) | Should -BeTrue
+        $section.LimitReached | Should -BeTrue
+        $section.Status | Should -Be 'Partial'
+    }
+
+    It 'does not claim truncation for an empty directory at the exact cap' {
+        $root = Join-Path $TestDrive 'hunt-empty'
+        $null = [IO.Directory]::CreateDirectory($root)
+        $section = New-HuntSection File
+        Invoke-HuntFiles -Section $section -Roots @($root) -DepthLimit 1 `
+            -Limit 1 -SampleLimit 5 -IncludeEmpty $false
+
+        $section.Candidates | Should -Be 1
+        $section.LimitReached | Should -BeFalse
+        $section.Status | Should -Be 'Complete'
+    }
+}

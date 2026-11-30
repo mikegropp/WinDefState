@@ -61,6 +61,17 @@ $releaseBuilderParseErrors = $null
 if ($releaseBuilderParseErrors.Count -gt 0) {
     throw ($releaseBuilderParseErrors.Message -join [Environment]::NewLine)
 }
+$huntPath = Join-Path $repositoryRoot 'WinDefState.Hunt.ps1'
+$huntNativePath = Join-Path $repositoryRoot 'WinDefState.Hunt.Native.cs'
+$huntTokens = $null
+$huntParseErrors = $null
+[void][System.Management.Automation.Language.Parser]::ParseFile($huntPath, [ref]$huntTokens, [ref]$huntParseErrors)
+if ($huntParseErrors.Count -gt 0) {
+    throw ($huntParseErrors.Message -join [Environment]::NewLine)
+}
+if (-not (Test-Path -LiteralPath $huntNativePath -PathType Leaf)) {
+    throw 'The Hunt native helper is missing.'
+}
 $releaseBuilderText = Get-Content -LiteralPath $releaseBuilderPath -Raw
 $windowsSnapshotText = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'WindowsSnapshot.ps1') -Raw
 $engineRegionNames = @(

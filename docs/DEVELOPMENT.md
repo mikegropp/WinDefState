@@ -35,6 +35,11 @@ It refuses to overwrite existing targets. The inspection UI requires its
 environment and health scripts in the same directory. Tagged releases run the
 test gates before publishing.
 
+The Hunt entry point also requires its adjacent `WinDefState.Hunt.Native.cs`
+source. The release archive and loose assets include both files. Hunt's native
+helper can be syntax-checked independently with a C# compiler; Windows runtime
+checks are authoritative for the P/Invoke calls and DACL classifications.
+
 Checksums detect damaged or mismatched files; they do not authenticate a publisher.
 Authenticode signing requires a protected signing identity and is not implemented.
 

@@ -80,7 +80,9 @@ $looseEnginePath = Join-Path $fullOutputPath 'WinDefState.ps1'
 $looseGuiPath = Join-Path $fullOutputPath 'WinDefState.Gui.ps1'
 $inspectionFiles = @('WinDefState.Health.ps1', 'WinDefState.Environment.ps1', 'WinDefState.Inspect.Gui.ps1')
 $inspectionTargets = @($inspectionFiles | ForEach-Object { Join-Path $fullOutputPath $_ })
-$sourceRelativePaths = @('WinDefState.ps1', 'WinDefState.Gui.ps1', 'README.md', 'docs/ARCHITECTURE.md', 'docs/INSPECTION.md', 'docs/STATE.md', 'docs/DEVELOPMENT.md', 'docs/LAPS-INVENTORY.md', 'docs/TIME-SYNC-INVENTORY.md', 'docs/inspection-dashboard.png') + $inspectionFiles
+$huntFiles = @('WinDefState.Hunt.ps1', 'WinDefState.Hunt.Native.cs')
+$huntTargets = @($huntFiles | ForEach-Object { Join-Path $fullOutputPath $_ })
+$sourceRelativePaths = @('WinDefState.ps1', 'WinDefState.Gui.ps1', 'README.md', 'docs/ARCHITECTURE.md', 'docs/INSPECTION.md', 'docs/HUNT.md', 'docs/STATE.md', 'docs/DEVELOPMENT.md', 'docs/LAPS-INVENTORY.md', 'docs/TIME-SYNC-INVENTORY.md', 'docs/inspection-dashboard.png') + $inspectionFiles + $huntFiles
 
 foreach ($sourceRelativePath in $sourceRelativePaths) {
     $sourcePath = Join-Path $repositoryRoot $sourceRelativePath
@@ -89,7 +91,7 @@ foreach ($sourceRelativePath in $sourceRelativePaths) {
     }
 }
 
-foreach ($targetPath in (@($packagePath, $archivePath, $manifestPath, $looseEnginePath, $looseGuiPath) + $inspectionTargets)) {
+foreach ($targetPath in (@($packagePath, $archivePath, $manifestPath, $looseEnginePath, $looseGuiPath) + $inspectionTargets + $huntTargets)) {
     if (Test-Path -LiteralPath $targetPath) {
         throw "Release target already exists: $targetPath"
     }
@@ -115,12 +117,18 @@ Copy-Item -LiteralPath (Join-Path $repositoryRoot 'WinDefState.Gui.ps1') -Destin
 foreach ($relativePath in $inspectionFiles) {
     Copy-Item -LiteralPath (Join-Path $repositoryRoot $relativePath) -Destination (Join-Path $fullOutputPath $relativePath)
 }
+foreach ($relativePath in $huntFiles) {
+    Copy-Item -LiteralPath (Join-Path $repositoryRoot $relativePath) -Destination (Join-Path $fullOutputPath $relativePath)
+}
 
 $releaseHashLines = @(
     Get-ReleaseHashLine -Path $looseGuiPath -Name 'WinDefState.Gui.ps1'
     Get-ReleaseHashLine -Path $looseEnginePath -Name 'WinDefState.ps1'
     Get-ReleaseHashLine -Path $archivePath -Name ([IO.Path]::GetFileName($archivePath))
     foreach ($relativePath in $inspectionFiles) {
+        Get-ReleaseHashLine -Path (Join-Path $fullOutputPath $relativePath) -Name $relativePath
+    }
+    foreach ($relativePath in $huntFiles) {
         Get-ReleaseHashLine -Path (Join-Path $fullOutputPath $relativePath) -Name $relativePath
     }
 )
@@ -134,4 +142,5 @@ Write-Utf8NoBomText -Path $manifestPath -Content (($releaseHashLines -join "`n")
     ManifestPath = $manifestPath
     EnginePath   = $looseEnginePath
     GuiPath      = $looseGuiPath
+    HuntPath     = Join-Path $fullOutputPath 'WinDefState.Hunt.ps1'
 }

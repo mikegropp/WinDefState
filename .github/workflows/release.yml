@@ -53,6 +53,8 @@ jobs:
             '.\dist\WinDefState.Health.ps1'
             '.\dist\WinDefState.Environment.ps1'
             '.\dist\WinDefState.Inspect.Gui.ps1'
+            '.\dist\WinDefState.Hunt.ps1'
+            '.\dist\WinDefState.Hunt.Native.cs'
             ".\dist\WinDefState-$tag.zip"
             ".\dist\WinDefState-$tag-SHA256SUMS.txt"
           )

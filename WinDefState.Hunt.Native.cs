@@ -1,0 +1,461 @@
+// WinDefState.Hunt native security descriptor reads. No setter APIs are imported.
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+namespace WinDefState.Hunt
+{
+    public sealed class DaclResult
+    {
+        public string Name { get; set; }
+        public string State { get; set; }
+        public int AceCount { get; set; }
+        public int ErrorCode { get; set; }
+        public string Error { get; set; }
+
+        public static DaclResult Failure(string name, int code)
+        {
+            return new DaclResult {
+                Name = name, State = "Unknown", AceCount = -1,
+                ErrorCode = code, Error = new Win32Exception(code).Message
+            };
+        }
+    }
+
+    public static class DaclProbe
+    {
+        private const uint DACL_SECURITY_INFORMATION = 0x00000004;
+        private const int SE_FILE_OBJECT = 1;
+        private const int SE_REGISTRY_KEY = 4;
+        private const uint READ_CONTROL = 0x00020000;
+        private const uint SC_MANAGER_CONNECT = 0x0001;
+        private const uint FILE_SHARE_READ = 0x0001;
+        private const uint FILE_SHARE_WRITE = 0x0002;
+        private const uint FILE_SHARE_DELETE = 0x0004;
+        private const uint OPEN_EXISTING = 3;
+        private const int ERROR_INSUFFICIENT_BUFFER = 122;
+        private const int ERROR_MORE_DATA = 234;
+        private const int ERROR_NO_MORE_ITEMS = 259;
+        private const uint MAX_PREFERRED_LENGTH = 0xffffffff;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct AclSizeInformation
+        {
+            public uint AceCount;
+            public uint AclBytesInUse;
+            public uint AclBytesFree;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct UnicodeString
+        {
+            public ushort Length;
+            public ushort MaximumLength;
+            public IntPtr Buffer;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ObjectAttributes
+        {
+            public uint Length;
+            public IntPtr RootDirectory;
+            public IntPtr ObjectName;
+            public uint Attributes;
+            public IntPtr SecurityDescriptor;
+            public IntPtr SecurityQualityOfService;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct IoStatusBlock
+        {
+            public IntPtr Status;
+            public IntPtr Information;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ShareInfo502
+        {
+            public IntPtr Name;
+            public uint Type;
+            public IntPtr Remark;
+            public uint Permissions;
+            public uint MaxUses;
+            public uint CurrentUses;
+            public IntPtr Path;
+            public IntPtr Password;
+            public uint Reserved;
+            public IntPtr SecurityDescriptor;
+        }
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, EntryPoint = "GetNamedSecurityInfoW")]
+        private static extern uint GetNamedSecurityInfo(
+            string name, int objectType, uint securityInfo, out IntPtr owner,
+            out IntPtr group, out IntPtr dacl, out IntPtr sacl, out IntPtr descriptor);
+
+        [DllImport("advapi32.dll")]
+        private static extern uint GetSecurityInfo(
+            SafeFileHandle handle, int objectType, uint securityInfo, out IntPtr owner,
+            out IntPtr group, out IntPtr dacl, out IntPtr sacl, out IntPtr descriptor);
+
+        [DllImport("advapi32.dll")]
+        private static extern uint GetSecurityInfo(
+            IntPtr handle, int objectType, uint securityInfo, out IntPtr owner,
+            out IntPtr group, out IntPtr dacl, out IntPtr sacl, out IntPtr descriptor);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetSecurityDescriptorDacl(
+            IntPtr descriptor, [MarshalAs(UnmanagedType.Bool)] out bool present,
+            out IntPtr dacl, [MarshalAs(UnmanagedType.Bool)] out bool defaulted);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetAclInformation(
+            IntPtr acl, out AclSizeInformation information, uint length, int informationClass);
+
+        [DllImport("advapi32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool IsValidSecurityDescriptor(IntPtr descriptor);
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr LocalFree(IntPtr memory);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "CreateFileW")]
+        private static extern SafeFileHandle CreateFile(
+            string name, uint desiredAccess, uint shareMode, IntPtr securityAttributes,
+            uint creationDisposition, uint flagsAndAttributes, IntPtr templateFile);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "OpenSCManagerW")]
+        private static extern IntPtr OpenSCManager(string machine, string database, uint access);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "OpenServiceW")]
+        private static extern IntPtr OpenService(IntPtr manager, string name, uint access);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool QueryServiceObjectSecurity(
+            IntPtr service, uint securityInfo, IntPtr buffer, uint bufferSize, out uint bytesNeeded);
+
+        [DllImport("advapi32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CloseServiceHandle(IntPtr handle);
+
+        [DllImport("ntdll.dll")]
+        private static extern int NtOpenFile(out IntPtr handle, uint desiredAccess,
+            ref ObjectAttributes attributes, out IoStatusBlock statusBlock,
+            uint shareAccess, uint openOptions);
+
+        [DllImport("ntdll.dll")]
+        private static extern int NtQueryDirectoryFile(
+            SafeFileHandle handle, IntPtr eventHandle, IntPtr apcRoutine,
+            IntPtr apcContext, out IoStatusBlock statusBlock, IntPtr information,
+            uint length, int informationClass, [MarshalAs(UnmanagedType.U1)] bool returnSingleEntry,
+            IntPtr fileName, [MarshalAs(UnmanagedType.U1)] bool restartScan);
+
+        [DllImport("ntdll.dll")]
+        private static extern uint RtlNtStatusToDosError(int status);
+
+        [DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
+        private static extern uint NetShareEnum(
+            string serverName, uint level, out IntPtr buffer, uint preferredMaximumLength,
+            out uint entriesRead, out uint totalEntries, ref uint resumeHandle);
+
+        [DllImport("netapi32.dll")]
+        private static extern uint NetApiBufferFree(IntPtr buffer);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, EntryPoint = "RegOpenKeyExW")]
+        private static extern int RegOpenKeyEx(IntPtr key, string subkey, uint options,
+            uint desiredAccess, out IntPtr result);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, EntryPoint = "RegEnumKeyExW")]
+        private static extern int RegEnumKeyEx(IntPtr key, uint index,
+            StringBuilder name, ref uint nameLength, IntPtr reserved,
+            IntPtr className, IntPtr classLength, IntPtr lastWriteTime);
+
+        [DllImport("advapi32.dll")]
+        private static extern int RegCloseKey(IntPtr key);
+
+        private static IntPtr RegistryHive(string hive)
+        {
+            switch (hive.ToUpperInvariant()) {
+                case "HKLM": return new IntPtr(unchecked((int)0x80000002));
+                case "HKCU": return new IntPtr(unchecked((int)0x80000001));
+                case "HKCR": return new IntPtr(unchecked((int)0x80000000));
+                case "HKU": return new IntPtr(unchecked((int)0x80000003));
+                case "HKCC": return new IntPtr(unchecked((int)0x80000005));
+                default: throw new ArgumentException("Unsupported registry hive: " + hive);
+            }
+        }
+
+        private static DaclResult Classify(string name, IntPtr descriptor)
+        {
+            if (descriptor == IntPtr.Zero || !IsValidSecurityDescriptor(descriptor))
+                return DaclResult.Failure(name, 1338); // ERROR_INVALID_SECURITY_DESCR
+
+            bool present, defaulted;
+            IntPtr dacl;
+            if (!GetSecurityDescriptorDacl(descriptor, out present, out dacl, out defaulted))
+                return DaclResult.Failure(name, Marshal.GetLastWin32Error());
+
+            if (!present)
+                return new DaclResult { Name = name, State = "Absent", AceCount = -1 };
+            if (dacl == IntPtr.Zero)
+                return new DaclResult { Name = name, State = "Null", AceCount = -1 };
+
+            AclSizeInformation info;
+            if (!GetAclInformation(dacl, out info,
+                (uint)Marshal.SizeOf(typeof(AclSizeInformation)), 2))
+                return DaclResult.Failure(name, Marshal.GetLastWin32Error());
+
+            return new DaclResult {
+                Name = name, State = info.AceCount == 0 ? "Empty" : "Populated",
+                AceCount = checked((int)info.AceCount)
+            };
+        }
+
+        public static DaclResult QueryFile(string path)
+        {
+            IntPtr owner, group, dacl, sacl, descriptor;
+            uint code = GetNamedSecurityInfo(path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                out owner, out group, out dacl, out sacl, out descriptor);
+            try {
+                return code == 0 ? Classify(path, descriptor) : DaclResult.Failure(path, checked((int)code));
+            } finally {
+                if (descriptor != IntPtr.Zero) LocalFree(descriptor);
+            }
+        }
+
+        public static DaclResult QueryPipe(string name)
+        {
+            string path = @"\\.\pipe\" + name;
+            using (SafeFileHandle handle = CreateFile(path, READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero)) {
+                if (handle.IsInvalid)
+                    return DaclResult.Failure(path, Marshal.GetLastWin32Error());
+                IntPtr owner, group, dacl, sacl, descriptor;
+                uint code = GetSecurityInfo(handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                    out owner, out group, out dacl, out sacl, out descriptor);
+                try {
+                    return code == 0 ? Classify(path, descriptor) : DaclResult.Failure(path, checked((int)code));
+                } finally {
+                    if (descriptor != IntPtr.Zero) LocalFree(descriptor);
+                }
+            }
+        }
+
+        public static DaclResult QueryService(string name)
+        {
+            IntPtr manager = OpenSCManager(null, null, SC_MANAGER_CONNECT);
+            if (manager == IntPtr.Zero)
+                return DaclResult.Failure(name, Marshal.GetLastWin32Error());
+            try {
+                IntPtr service = OpenService(manager, name, READ_CONTROL);
+                if (service == IntPtr.Zero)
+                    return DaclResult.Failure(name, Marshal.GetLastWin32Error());
+                try {
+                    uint needed;
+                    QueryServiceObjectSecurity(service, DACL_SECURITY_INFORMATION,
+                        IntPtr.Zero, 0, out needed);
+                    int code = Marshal.GetLastWin32Error();
+                    if (needed > 8192)
+                        return new DaclResult { Name = name, State = "Unknown", AceCount = -1,
+                            ErrorCode = ERROR_INSUFFICIENT_BUFFER,
+                            Error = "Service descriptor exceeds the 8192-byte API limit." };
+                    if (code != ERROR_INSUFFICIENT_BUFFER || needed == 0)
+                        return DaclResult.Failure(name, code);
+                    IntPtr buffer = Marshal.AllocHGlobal(checked((int)needed));
+                    try {
+                        if (!QueryServiceObjectSecurity(service, DACL_SECURITY_INFORMATION,
+                            buffer, needed, out needed))
+                            return DaclResult.Failure(name, Marshal.GetLastWin32Error());
+                        return Classify(name, buffer);
+                    } finally {
+                        Marshal.FreeHGlobal(buffer);
+                    }
+                } finally {
+                    CloseServiceHandle(service);
+                }
+            } finally {
+                CloseServiceHandle(manager);
+            }
+        }
+
+        public static DaclResult QueryRegistry(string hive, string subkey)
+        {
+            string name = hive + @"\" + subkey;
+            IntPtr handle;
+            int code = RegOpenKeyEx(RegistryHive(hive), subkey, 0, READ_CONTROL, out handle);
+            if (code != 0) return DaclResult.Failure(name, code);
+            try {
+                IntPtr owner, group, dacl, sacl, descriptor;
+                uint queryCode = GetSecurityInfo(handle, SE_REGISTRY_KEY, DACL_SECURITY_INFORMATION,
+                    out owner, out group, out dacl, out sacl, out descriptor);
+                try {
+                    return queryCode == 0 ? Classify(name, descriptor)
+                        : DaclResult.Failure(name, checked((int)queryCode));
+                } finally {
+                    if (descriptor != IntPtr.Zero) LocalFree(descriptor);
+                }
+            } finally {
+                RegCloseKey(handle);
+            }
+        }
+
+        public static string[] EnumerateRegistrySubkeys(string hive, string subkey, int maxNames)
+        {
+            if (maxNames < 0) throw new ArgumentOutOfRangeException("maxNames");
+            IntPtr handle;
+            int code = RegOpenKeyEx(RegistryHive(hive), subkey, 0, 0x0008, out handle);
+            if (code != 0) throw new Win32Exception(code);
+            try {
+                var names = new List<string>();
+                for (uint index = 0; ; index++) {
+                    var buffer = new StringBuilder(256);
+                    uint length = 256;
+                    code = RegEnumKeyEx(handle, index, buffer, ref length,
+                        IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+                    if (code == ERROR_NO_MORE_ITEMS) break;
+                    if (code != 0) throw new Win32Exception(code);
+                    names.Add(buffer.ToString());
+                    if (names.Count > maxNames) break;
+                }
+                names.Sort(StringComparer.OrdinalIgnoreCase);
+                return names.ToArray();
+            } finally {
+                RegCloseKey(handle);
+            }
+        }
+
+        public static string[] EnumeratePipes(int maxNames)
+        {
+            if (maxNames < 1) throw new ArgumentOutOfRangeException("maxNames");
+            const string path = @"\Device\NamedPipe\";
+            IntPtr nameBuffer = Marshal.StringToHGlobalUni(path);
+            IntPtr nameStruct = IntPtr.Zero;
+            try {
+                var name = new UnicodeString {
+                    Length = checked((ushort)(path.Length * 2)),
+                    MaximumLength = checked((ushort)((path.Length + 1) * 2)),
+                    Buffer = nameBuffer
+                };
+                nameStruct = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(UnicodeString)));
+                Marshal.StructureToPtr(name, nameStruct, false);
+                var attributes = new ObjectAttributes {
+                    Length = (uint)Marshal.SizeOf(typeof(ObjectAttributes)),
+                    ObjectName = nameStruct,
+                    Attributes = 0x40 // OBJ_CASE_INSENSITIVE
+                };
+                IoStatusBlock openStatus;
+                IntPtr rawHandle;
+                int status = NtOpenFile(out rawHandle, 0x00100001, ref attributes,
+                    out openStatus, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    0x21); // FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT
+                if (status != 0)
+                    throw new Win32Exception(checked((int)RtlNtStatusToDosError(status)));
+                using (var handle = new SafeFileHandle(rawHandle, true)) {
+                    var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    int bufferSize = 65536;
+                    IntPtr buffer = Marshal.AllocHGlobal(bufferSize);
+                    try {
+                        bool restart = true;
+                        for (int call = 0; call < 10000; call++) {
+                            IoStatusBlock queryStatus;
+                            status = NtQueryDirectoryFile(handle, IntPtr.Zero, IntPtr.Zero,
+                                IntPtr.Zero, out queryStatus, buffer, (uint)bufferSize,
+                                1, false, IntPtr.Zero, restart); // FileDirectoryInformation
+                            if (status == unchecked((int)0x80000006) ||
+                                status == unchecked((int)0xC000000F)) // no more / no such file
+                                break;
+                            if (status == unchecked((int)0x80000005) ||
+                                (status == 0 && queryStatus.Information.ToInt64() == 0)) {
+                                if (bufferSize >= 1048576)
+                                    throw new InvalidOperationException("Pipe directory entry does not fit the 1 MiB buffer bound.");
+                                Marshal.FreeHGlobal(buffer);
+                                buffer = IntPtr.Zero;
+                                bufferSize = 1048576;
+                                buffer = Marshal.AllocHGlobal(bufferSize);
+                                continue;
+                            }
+                            if (status != 0)
+                                throw new Win32Exception(checked((int)RtlNtStatusToDosError(status)));
+                            long bytes = queryStatus.Information.ToInt64();
+                            if (bytes < 64 || bytes > bufferSize)
+                                throw new InvalidOperationException("Pipe directory returned an invalid entry batch.");
+                            int offset = 0;
+                            while (true) {
+                                if (offset + 64 > bytes)
+                                    throw new InvalidOperationException("Pipe directory entry header exceeds the buffer.");
+                                int next = Marshal.ReadInt32(buffer, offset);
+                                int nameLength = Marshal.ReadInt32(buffer, offset + 60);
+                                if (nameLength < 0 || (nameLength & 1) != 0 ||
+                                    offset + 64L + nameLength > bytes)
+                                    throw new InvalidOperationException("Pipe directory entry name exceeds the buffer.");
+                                string pipeName = Marshal.PtrToStringUni(
+                                    IntPtr.Add(buffer, offset + 64), nameLength / 2);
+                                if (pipeName != "." && pipeName != "..") names.Add(pipeName);
+                                if (names.Count > maxNames) break;
+                                if (next == 0) break;
+                                if (next < 64 || offset + (long)next >= bytes)
+                                    throw new InvalidOperationException("Pipe directory next-entry offset is invalid.");
+                                offset += next;
+                            }
+                            if (names.Count > maxNames) break;
+                            restart = false;
+                            if (call == 9999)
+                                throw new InvalidOperationException("Pipe directory exceeded the 10000-batch safety bound.");
+                        }
+                    } finally {
+                        if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer);
+                    }
+                    var sorted = new List<string>(names);
+                    sorted.Sort(StringComparer.OrdinalIgnoreCase);
+                    return sorted.ToArray();
+                }
+            } finally {
+                if (nameStruct != IntPtr.Zero) Marshal.FreeHGlobal(nameStruct);
+                Marshal.FreeHGlobal(nameBuffer);
+            }
+        }
+
+        public static DaclResult[] QueryShares()
+        {
+            var results = new List<DaclResult>();
+            uint resume = 0;
+            for (int batch = 0; batch < 100; batch++) {
+                IntPtr buffer;
+                uint read, total;
+                uint previousResume = resume;
+                uint code = NetShareEnum(null, 502, out buffer, MAX_PREFERRED_LENGTH,
+                    out read, out total, ref resume);
+                try {
+                    if (code != 0 && code != ERROR_MORE_DATA)
+                        throw new Win32Exception(checked((int)code));
+                    if (read > 0 && buffer == IntPtr.Zero)
+                        throw new InvalidOperationException("Share enumeration returned entries without a buffer.");
+                    int size = Marshal.SizeOf(typeof(ShareInfo502));
+                    for (uint i = 0; i < read; i++) {
+                        var share = (ShareInfo502)Marshal.PtrToStructure(
+                            IntPtr.Add(buffer, checked((int)i * size)), typeof(ShareInfo502));
+                        string name = Marshal.PtrToStringUni(share.Name) ?? "<unnamed>";
+                        results.Add(share.SecurityDescriptor == IntPtr.Zero
+                            ? new DaclResult { Name = name, State = "Unknown", AceCount = -1,
+                                Error = "Share descriptor was not returned." }
+                            : Classify(name, share.SecurityDescriptor));
+                    }
+                } finally {
+                    if (buffer != IntPtr.Zero) NetApiBufferFree(buffer);
+                }
+                if (code == 0) break;
+                if (read == 0 && resume == previousResume)
+                    throw new InvalidOperationException("Share enumeration made no progress.");
+                if (batch == 99)
+                    throw new InvalidOperationException("Share enumeration exceeded the 100-batch safety bound.");
+            }
+            return results.ToArray();
+        }
+    }
+}

@@ -6,6 +6,8 @@ Capture a Windows environment before testing and compare it afterward.
 - Firewall rules, network configuration, services, tasks, and installed software
 - Windows security health and version support
 - JSON baselines, before/after comparisons, and HTML reports
+- A separate, bounded exposure scan for null and absent DACLs on local pipes,
+  shares, services, files, and registry keys
 
 ![WinDefState environment inventory](docs/inspection-dashboard.png)
 
@@ -103,9 +105,21 @@ Compare the saved files:
 .\WinDefState.Environment.ps1 -BaselinePath .\before.json -CurrentPath .\after.json -OutputPath .\changes.html -Format Html
 ```
 
+Run the separate vulnerability hunt. Keep `WinDefState.Hunt.Native.cs` next to
+the script:
+
+```powershell
+.\WinDefState.Hunt.ps1 -OutputPath .\hunt.json
+```
+
+The hunt records exact null, absent, empty, and populated DACL states, plus
+access failures and scan limits. A finding is a lead for impact validation, not
+proof of an exploitable vulnerability. See the [Hunt guide](docs/HUNT.md).
+
 ## Documentation
 
 - [Inspection guide](docs/INSPECTION.md) — coverage, comparisons, and limitations
+- [Hunt guide](docs/HUNT.md) — DACL exposure scan, coverage, and limits
 - [State reference](docs/STATE.md) — saved files, recovery, and provider caveats
 - [Development](docs/DEVELOPMENT.md) — tests and release builds
 - [Architecture](docs/ARCHITECTURE.md) — implementation and compatibility contracts
