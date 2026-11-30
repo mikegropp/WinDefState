@@ -241,10 +241,71 @@ public sealed class WinDefStateHuntTestDescriptor : IDisposable
         $probe.MetadataErrorCode | Should -Be 1060
     }
 
+    It 'resolves exact local EXE images and rejects ambiguous service paths' {
+        foreach ($raw in @(
+            'C:\Vendor\service.exe',
+            'C:\Vendor\service.exe -run',
+            '"C:\Program Files\Vendor\service.exe" -run')) {
+            $image = [WinDefState.Hunt.HuntServiceImagePath]::Resolve($raw)
+            $image.State | Should -Be 'Resolved'
+            $image.Path | Should -Match '^[A-Za-z]:\\'
+            $image.Path | Should -Match '\.exe$'
+        }
+        foreach ($raw in @(
+            'C:\Program Files\Vendor\service.exe -run',
+            '%SystemRoot%\System32\service.exe',
+            '\\server\share\service.exe',
+            'C:\Vendor\..\service.exe',
+            'C:\Vendor\service.sys',
+            'C:\Vendor\service.exe:stream')) {
+            $image = [WinDefState.Hunt.HuntServiceImagePath]::Resolve($raw)
+            $image.State | Should -Be 'Unknown'
+            $image.Path | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'tests exact write-data handle access without changing the image file' {
+        $path = Join-Path $TestDrive 'service-image.exe'
+        [IO.File]::WriteAllBytes($path, [byte[]](1, 2, 3, 4, 5))
+        $before = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash
+
+        $right = [WinDefState.Hunt.HuntFileRightProbe]::ProbeWriteData($path)
+
+        $right.Name | Should -Be 'FILE_WRITE_DATA'
+        $right.State | Should -Be 'Allowed'
+        (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash | Should -Be $before
+        [WinDefState.Hunt.HuntFileRightProbe]::ProbeWriteData($TestDrive).State |
+            Should -Be 'Unknown'
+    }
+
+    It 'reads service configuration without requesting service-control write rights' {
+        $scanner = [WinDefState.Hunt.HuntServiceRightScanner]::new()
+        try { $config = $scanner.ReadConfiguration('EventLog') }
+        finally { $scanner.Dispose() }
+        $config.MetadataState | Should -Be 'Available'
+        @($config.Rights).Count | Should -Be 0
+        $config.BinaryPath | Should -Not -BeNullOrEmpty
+    }
+
     It 'marks the service-right scan not applicable for a nonstandard caller token' {
         $caller = Get-HuntCallerContext
         $section = New-HuntSection ServiceControl
         Invoke-HuntServiceControl -Section $section -Limit 2 -SampleLimit 5 -Caller $caller
+
+        if ($caller.IsStandardMediumUser) {
+            $section.Candidates | Should -Be 2
+            $section.Enumerated | Should -Be 2
+        } else {
+            $section.Status | Should -Be 'NotApplicable'
+            $section.Candidates | Should -Be 0
+            $section.Findings.Count | Should -Be 0
+        }
+    }
+
+    It 'keeps service-image write checks out of nonstandard caller contexts' {
+        $caller = Get-HuntCallerContext
+        $section = New-HuntSection ServiceImageWrite
+        Invoke-HuntServiceImageWrite -Section $section -Limit 2 -SampleLimit 5 -Caller $caller
 
         if ($caller.IsStandardMediumUser) {
             $section.Candidates | Should -Be 2

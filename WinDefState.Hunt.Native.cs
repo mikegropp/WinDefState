@@ -576,6 +576,7 @@ namespace WinDefState.Hunt
         public string Name { get; set; }
         public string State { get; set; }
         public int ErrorCode { get; set; }
+        public string Reason { get; set; }
     }
 
     public sealed class HuntServiceRightResult
@@ -693,6 +694,15 @@ namespace WinDefState.Hunt
             }
         }
 
+        public HuntServiceRightResult ReadConfiguration(string name)
+        {
+            if (manager == IntPtr.Zero) throw new ObjectDisposedException("HuntServiceRightScanner");
+            if (String.IsNullOrWhiteSpace(name)) throw new ArgumentException("Service name is empty.");
+            var result = new HuntServiceRightResult { Name = name, Rights = new HuntRightResult[0] };
+            ReadMetadata(name, result);
+            return result;
+        }
+
         public HuntServiceRightResult Probe(string name)
         {
             if (manager == IntPtr.Zero) throw new ObjectDisposedException("HuntServiceRightScanner");
@@ -712,6 +722,172 @@ namespace WinDefState.Hunt
             if (manager != IntPtr.Zero) {
                 CloseServiceHandle(manager);
                 manager = IntPtr.Zero;
+            }
+        }
+    }
+
+    public sealed class HuntImagePathResult
+    {
+        public string State { get; set; }
+        public string Path { get; set; }
+        public string Reason { get; set; }
+    }
+
+    public static class HuntServiceImagePath
+    {
+        private static HuntImagePathResult Unknown(string reason)
+        {
+            return new HuntImagePathResult { State = "Unknown", Reason = reason };
+        }
+
+        // QueryServiceConfigW may include arguments. We accept only a quoted
+        // executable or an unquoted first token that is itself an absolute EXE.
+        // Ambiguous unquoted paths, variables, devices, and network paths stay Unknown.
+        public static HuntImagePathResult Resolve(string binaryPath)
+        {
+            if (String.IsNullOrWhiteSpace(binaryPath)) return Unknown("Service image path is empty.");
+            string input = binaryPath.Trim();
+            string candidate;
+            if (input[0] == '"') {
+                int close = input.IndexOf('"', 1);
+                if (close < 0 || (close + 1 < input.Length && !Char.IsWhiteSpace(input[close + 1])))
+                    return Unknown("Quoted service image path is malformed.");
+                candidate = input.Substring(1, close - 1);
+            } else {
+                int end = 0;
+                while (end < input.Length && !Char.IsWhiteSpace(input[end])) end++;
+                candidate = input.Substring(0, end);
+            }
+            if (candidate.Length < 7 ||
+                !((candidate[0] >= 'A' && candidate[0] <= 'Z') ||
+                  (candidate[0] >= 'a' && candidate[0] <= 'z')) ||
+                candidate[1] != ':' || candidate[2] != '\\' ||
+                !candidate.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                return Unknown("Image is not an unambiguous absolute local EXE path.");
+            if (candidate.IndexOfAny(new char[] { '"', '%', '?', '*', '<', '>', '|', '/' }) >= 0 ||
+                candidate.IndexOf(':', 2) >= 0 || candidate.IndexOf('\0') >= 0)
+                return Unknown("Image path contains unsupported syntax.");
+            foreach (char c in candidate) {
+                if (Char.IsControl(c)) return Unknown("Image path contains a control character.");
+            }
+            string[] parts = candidate.Substring(3).Split('\\');
+            foreach (string part in parts) {
+                if (part.Length == 0 || part == "." || part == ".." ||
+                    part.EndsWith(".", StringComparison.Ordinal) ||
+                    part.EndsWith(" ", StringComparison.Ordinal))
+                    return Unknown("Image path contains an ambiguous segment.");
+            }
+            return new HuntImagePathResult { State = "Resolved", Path = candidate };
+        }
+    }
+
+    public static class HuntFileRightProbe
+    {
+        private const uint FILE_WRITE_DATA = 0x0002;
+        private const uint FILE_SHARE_READ = 0x0001;
+        private const uint FILE_SHARE_WRITE = 0x0002;
+        private const uint FILE_SHARE_DELETE = 0x0004;
+        private const uint OPEN_EXISTING = 3;
+        private const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+        private const uint FILE_ATTRIBUTE_DIRECTORY = 0x00000010;
+        private const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400;
+        private const uint INVALID_FILE_ATTRIBUTES = 0xffffffff;
+        private const uint DRIVE_FIXED = 3;
+        private const int ERROR_ACCESS_DENIED = 5;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ByHandleFileInformation
+        {
+            public uint Attributes;
+            public System.Runtime.InteropServices.ComTypes.FILETIME CreationTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME LastAccessTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME LastWriteTime;
+            public uint VolumeSerialNumber;
+            public uint FileSizeHigh;
+            public uint FileSizeLow;
+            public uint NumberOfLinks;
+            public uint FileIndexHigh;
+            public uint FileIndexLow;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true,
+            EntryPoint = "GetFileAttributesW")]
+        private static extern uint GetFileAttributes(string path);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, EntryPoint = "GetDriveTypeW")]
+        private static extern uint GetDriveType(string root);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true,
+            EntryPoint = "CreateFileW")]
+        private static extern SafeFileHandle CreateFile(string path, uint desiredAccess,
+            uint shareMode, IntPtr securityAttributes, uint creationDisposition,
+            uint flagsAndAttributes, IntPtr templateFile);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetFileInformationByHandle(
+            SafeFileHandle handle, out ByHandleFileInformation information);
+
+        private static HuntRightResult Unknown(int code, string reason)
+        {
+            return new HuntRightResult {
+                Name = "FILE_WRITE_DATA", State = "Unknown", ErrorCode = code,
+                Reason = reason
+            };
+        }
+
+        private static HuntRightResult CheckAncestors(string path)
+        {
+            string root = path.Substring(0, 3);
+            uint rootAttributes = GetFileAttributes(root);
+            if (rootAttributes == INVALID_FILE_ATTRIBUTES)
+                return Unknown(Marshal.GetLastWin32Error(), "Image drive root attributes were unavailable.");
+            if ((rootAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+                (rootAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+                return Unknown(0, "Image drive root is not an ordinary directory.");
+            int separator = path.IndexOf('\\', 3);
+            while (separator >= 0) {
+                string ancestor = path.Substring(0, separator);
+                uint attributes = GetFileAttributes(ancestor);
+                if (attributes == INVALID_FILE_ATTRIBUTES)
+                    return Unknown(Marshal.GetLastWin32Error(), "Image ancestor attributes were unavailable.");
+                if ((attributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+                    (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+                    return Unknown(0, "Image ancestor is not an ordinary directory.");
+                separator = path.IndexOf('\\', separator + 1);
+            }
+            return null;
+        }
+
+        public static HuntRightResult ProbeWriteData(string path)
+        {
+            if (String.IsNullOrWhiteSpace(path)) return Unknown(0, "Image path is empty.");
+            if (path.Length < 3 || GetDriveType(path.Substring(0, 3)) != DRIVE_FIXED)
+                return Unknown(0, "Image drive is not a local fixed volume.");
+            HuntRightResult ancestorError = CheckAncestors(path);
+            if (ancestorError != null) return ancestorError;
+            uint attributes = GetFileAttributes(path);
+            if (attributes == INVALID_FILE_ATTRIBUTES)
+                return Unknown(Marshal.GetLastWin32Error(), "Image attributes were unavailable.");
+            if ((attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0)
+                return Unknown(0, "Image is a directory or reparse point.");
+            using (SafeFileHandle handle = CreateFile(path, FILE_WRITE_DATA,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero)) {
+                if (handle.IsInvalid) {
+                    int code = Marshal.GetLastWin32Error();
+                    return code == ERROR_ACCESS_DENIED ?
+                        new HuntRightResult { Name = "FILE_WRITE_DATA", State = "Denied", ErrorCode = code } :
+                        Unknown(code, "Exact image write-data handle could not be opened.");
+                }
+                ByHandleFileInformation actual;
+                if (!GetFileInformationByHandle(handle, out actual))
+                    return Unknown(Marshal.GetLastWin32Error(), "Open image handle attributes were unavailable.");
+                if ((actual.Attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0)
+                    return Unknown(0, "Image changed to a directory or reparse point during the probe.");
+                ancestorError = CheckAncestors(path);
+                if (ancestorError != null) return ancestorError;
+                return new HuntRightResult { Name = "FILE_WRITE_DATA", State = "Allowed" };
             }
         }
     }

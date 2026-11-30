@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#!
 .SYNOPSIS
-Find selected Windows DACL exposures and current-user service-control rights.
+Find selected Windows DACL exposures and exact standard-user rights.
 .DESCRIPTION
 Read-only, bounded local scan. A null DACL and an absent DACL are distinct from
 an empty DACL; only the first two are reported as potential exposure. Findings
@@ -15,8 +15,8 @@ need an impact check in the relevant service or application context.
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Pipe', 'Share', 'Service', 'ServiceControl', 'File', 'Registry')]
-    [string[]]$Category = @('Pipe', 'Share', 'Service', 'ServiceControl', 'File', 'Registry'),
+    [ValidateSet('Pipe', 'Share', 'Service', 'ServiceControl', 'ServiceImageWrite', 'File', 'Registry')]
+    [string[]]$Category = @('Pipe', 'Share', 'Service', 'ServiceControl', 'ServiceImageWrite', 'File', 'Registry'),
     [string[]]$FileRoot = @(),
     [string[]]$RegistryRoot = @(),
     [ValidateRange(0, 64)][int]$MaxDepth = 2,
@@ -41,7 +41,9 @@ function Initialize-HuntNative {
         Add-Type -Path $nativePath -ErrorAction Stop
     }
     if (-not ('WinDefState.Hunt.HuntCallerContext' -as [type]) -or
-        -not ('WinDefState.Hunt.HuntServiceRightScanner' -as [type])) {
+        -not ('WinDefState.Hunt.HuntServiceRightScanner' -as [type]) -or
+        -not ('WinDefState.Hunt.HuntServiceImagePath' -as [type]) -or
+        -not ('WinDefState.Hunt.HuntFileRightProbe' -as [type])) {
         throw 'An older Hunt native helper is loaded. Start a fresh PowerShell session for this Hunt version.'
     }
 }
@@ -66,6 +68,7 @@ function New-HuntSection {
         RightsDenied = 0
         RightsUnknown = 0
         MetadataUnknown = 0
+        OutOfScope = 0
         Findings = [Collections.Generic.List[object]]::new()
         ErrorSamples = [Collections.Generic.List[object]]::new()
         Warnings = [Collections.Generic.List[string]]::new()
@@ -389,6 +392,129 @@ function Invoke-HuntServiceControl {
     }
 }
 
+function Invoke-HuntServiceImageWrite {
+    param($Section, [int]$Limit, [int]$SampleLimit, $Caller)
+    if ($Caller.Error) {
+        Add-HuntError $Section 'Current token' $Caller.Error -Enumeration -SampleLimit $SampleLimit
+        $Section.Status = 'Unavailable'
+        return
+    }
+    if (-not $Caller.IsStandardMediumUser) {
+        $Section.Status = 'NotApplicable'
+        $Section.Warnings.Add('Run this check from a standard-user Medium token. Elevated, filtered-admin, service, AppContainer, and other token contexts are not scored.')
+        return
+    }
+    $Section.Warnings.Add('The file probe opens and closes exact FILE_WRITE_DATA handles without writing; file-system filters or services may observe an open. Only unambiguous local EXE images of auto/demand LocalSystem Win32 services are evaluated.')
+    try { $services = @(Get-HuntServiceNames) }
+    catch {
+        Add-HuntError $Section 'SCM services and drivers' $_.Exception.Message -Enumeration -SampleLimit $SampleLimit
+        $Section.Status = 'Unavailable'
+        return
+    }
+    try { $scanner = [WinDefState.Hunt.HuntServiceRightScanner]::new() }
+    catch {
+        Add-HuntError $Section 'SCM connection' $_.Exception.Message -Enumeration -SampleLimit $SampleLimit
+        $Section.Status = 'Unavailable'
+        return
+    }
+    try {
+        foreach ($name in $services) {
+            if (Stop-HuntAtLimit $Section $Limit) { break }
+            $Section.Candidates++
+            try { $config = $scanner.ReadConfiguration($name) }
+            catch {
+                Add-HuntError $Section $name $_.Exception.Message -SampleLimit $SampleLimit
+                $Section.RightsUnknown++
+                $Section.MetadataUnknown++
+                continue
+            }
+            $Section.Enumerated++
+            if ($config.MetadataState -ne 'Available' -or
+                $null -eq $config.ServiceType -or $null -eq $config.StartType) {
+                Add-HuntError $Section $name 'Service configuration was unavailable.' `
+                    -Code $config.MetadataErrorCode -SampleLimit $SampleLimit
+                $Section.RightsUnknown++
+                $Section.MetadataUnknown++
+                continue
+            }
+            $win32Kind = [uint32]$config.ServiceType -band 0x30
+            if ($win32Kind -notin @(0x10, 0x20) -or
+                [uint32]$config.StartType -notin @(2, 3)) {
+                $Section.OutOfScope++
+                continue
+            }
+            if ([string]::IsNullOrWhiteSpace($config.StartName)) {
+                Add-HuntError $Section $name 'Service account name was unavailable.' -SampleLimit $SampleLimit
+                $Section.RightsUnknown++
+                $Section.MetadataUnknown++
+                continue
+            }
+            if ($config.StartName -ine 'LocalSystem') {
+                $Section.OutOfScope++
+                continue
+            }
+            $image = [WinDefState.Hunt.HuntServiceImagePath]::Resolve($config.BinaryPath)
+            if ($image.State -ne 'Resolved') {
+                Add-HuntError $Section $name $image.Reason -SampleLimit $SampleLimit
+                $Section.RightsUnknown++
+                continue
+            }
+            $right = [WinDefState.Hunt.HuntFileRightProbe]::ProbeWriteData($image.Path)
+            if ($right.State -eq 'Unknown') {
+                Add-HuntError $Section $name $right.Reason -Code $right.ErrorCode -SampleLimit $SampleLimit
+                $Section.RightsUnknown++
+                continue
+            }
+            try { $current = $scanner.ReadConfiguration($name) }
+            catch {
+                Add-HuntError $Section $name 'Service configuration could not be rechecked.' -SampleLimit $SampleLimit
+                $Section.RightsUnknown++
+                $Section.MetadataUnknown++
+                continue
+            }
+            if ($current.MetadataState -ne 'Available' -or
+                $current.BinaryPath -cne $config.BinaryPath -or
+                $current.StartName -cne $config.StartName -or
+                $current.ServiceType -ne $config.ServiceType -or
+                $current.StartType -ne $config.StartType) {
+                Add-HuntError $Section $name 'Service configuration changed during the image probe.' -SampleLimit $SampleLimit
+                $Section.RightsUnknown++
+                $Section.MetadataUnknown++
+                continue
+            }
+            $Section.Inspected++
+            if ($right.State -eq 'Allowed') {
+                $Section.RightsAllowed++
+                $Section.Findings.Add([pscustomobject]@{
+                    FindingType = 'ServiceImageWrite'
+                    ObjectType = 'ServiceImageWrite'
+                    Name = [string]$name
+                    DaclState = $null
+                    Classification = 'PotentialExposure'
+                    AccessRight = 'FILE_WRITE_DATA'
+                    CallerSid = [string]$Caller.Sid
+                    CallerIntegrity = [string]$Caller.Integrity
+                    CallerElevationType = [string]$Caller.ElevationType
+                    ServiceAccount = [string]$config.StartName
+                    BinaryPath = [string]$config.BinaryPath
+                    ExecutablePath = [string]$image.Path
+                    ServiceType = $config.ServiceType
+                    StartType = $config.StartType
+                    Evidence = 'CreateFileW granted an exact FILE_WRITE_DATA handle to the configured EXE for the recorded Medium standard-user token; the handle was closed without writing or changing the service.'
+                })
+            } elseif ($right.State -eq 'Denied') {
+                $Section.RightsDenied++
+            } else {
+                Add-HuntError $Section $name ('Unexpected image right state: ' + $right.State) -SampleLimit $SampleLimit
+                $Section.Inspected--
+                $Section.RightsUnknown++
+            }
+        }
+    } finally {
+        $scanner.Dispose()
+    }
+}
+
 function Invoke-HuntShares {
     param($Section, [int]$Limit, [int]$SampleLimit, [bool]$IncludeEmpty)
     try { $shares = @([WinDefState.Hunt.DaclProbe]::QueryShares() | Sort-Object Name) }
@@ -407,7 +533,7 @@ function Invoke-HuntShares {
 function Get-WinDefStateHuntReport {
     [CmdletBinding()]
     param(
-        [string[]]$Categories = @('Pipe', 'Share', 'Service', 'ServiceControl', 'File', 'Registry'),
+        [string[]]$Categories = @('Pipe', 'Share', 'Service', 'ServiceControl', 'ServiceImageWrite', 'File', 'Registry'),
         [string[]]$FileRoots = @(), [string[]]$RegistryRoots = @(),
         [int]$DepthLimit = 2, [int]$ObjectLimit = 20000,
         [int]$ErrorSampleLimit = 30, [bool]$IncludeEmpty = $false
@@ -431,7 +557,7 @@ function Get-WinDefStateHuntReport {
     $started = (Get-Date).ToUniversalTime().ToString('o')
     $caller = Get-HuntCallerContext
     $sections = [Collections.Generic.List[object]]::new()
-    foreach ($kind in @('Pipe', 'Share', 'Service', 'ServiceControl', 'File', 'Registry')) {
+    foreach ($kind in @('Pipe', 'Share', 'Service', 'ServiceControl', 'ServiceImageWrite', 'File', 'Registry')) {
         if ($kind -notin $Categories) { continue }
         $section = New-HuntSection $kind
         switch ($kind) {
@@ -439,6 +565,7 @@ function Get-WinDefStateHuntReport {
             'Share' { Invoke-HuntShares $section $ObjectLimit $ErrorSampleLimit $IncludeEmpty }
             'Service' { Invoke-HuntServices $section $ObjectLimit $ErrorSampleLimit $IncludeEmpty }
             'ServiceControl' { Invoke-HuntServiceControl $section $ObjectLimit $ErrorSampleLimit $caller }
+            'ServiceImageWrite' { Invoke-HuntServiceImageWrite $section $ObjectLimit $ErrorSampleLimit $caller }
             'File' { Invoke-HuntFiles $section $FileRoots $DepthLimit $ObjectLimit $ErrorSampleLimit $IncludeEmpty }
             'Registry' { Invoke-HuntRegistry $section $RegistryRoots $DepthLimit $ObjectLimit $ErrorSampleLimit $IncludeEmpty }
         }
@@ -454,6 +581,7 @@ function Get-WinDefStateHuntReport {
             RightsDenied = $section.RightsDenied
             RightsUnknown = $section.RightsUnknown
             MetadataUnknown = $section.MetadataUnknown
+            OutOfScope = $section.OutOfScope
             Findings = @($section.Findings.ToArray())
             ErrorSamples = @($section.ErrorSamples.ToArray())
             Warnings = @($section.Warnings.ToArray())
@@ -462,7 +590,7 @@ function Get-WinDefStateHuntReport {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = [Security.Principal.WindowsPrincipal]::new($identity)
     [pscustomobject]@{
-        SchemaVersion = 2
+        SchemaVersion = 3
         ReportType = 'WinDefState.Hunt'
         ComputerName = $env:COMPUTERNAME
         StartedAtUtc = $started
@@ -473,8 +601,9 @@ function Get-WinDefStateHuntReport {
             Categories = @($Categories)
             FileRoots = if ('File' -in $Categories) { @($FileRoots) } else { @() }
             RegistryRoots = if ('Registry' -in $Categories) { @($RegistryRoots) } else { @() }
-            ServiceKinds = if ('Service' -in $Categories -or 'ServiceControl' -in $Categories) { @('Win32Service', 'DeviceDriver') } else { @() }
+            ServiceKinds = if ('Service' -in $Categories -or 'ServiceControl' -in $Categories) { @('Win32Service', 'DeviceDriver') } elseif ('ServiceImageWrite' -in $Categories) { @('Win32Service') } else { @() }
             ServiceControlRights = if ('ServiceControl' -in $Categories) { @('SERVICE_CHANGE_CONFIG', 'WRITE_DAC', 'WRITE_OWNER') } else { @() }
+            ServiceImageWriteRights = if ('ServiceImageWrite' -in $Categories) { @('FILE_WRITE_DATA') } else { @() }
             MaxDepth = $DepthLimit
             MaxObjectsPerCategory = $ObjectLimit
             IncludesEmptyDaclObservations = $IncludeEmpty
@@ -492,6 +621,8 @@ function Get-WinDefStateHuntReport {
             'SCM enumeration can omit services hidden from the caller; Service Complete covers returned Win32 and device-driver names, not every possible service object.'
             'ServiceControl only scores exact OpenServiceW rights from a Medium standard-user token. A granted right is a potential exposure, not proof that a service can be changed, started, or exploited.'
             'ServiceControl uses separate exact-right handle opens. A service can change between probes; unavailable configuration or rights remain Unknown.'
+            'ServiceImageWrite covers only unambiguous local EXE images configured for auto/demand LocalSystem Win32 services. It does not evaluate service DLLs, drivers, other accounts, disabled services, directory replacement, arguments, or ambiguous paths.'
+            'ServiceImageWrite tests an exact FILE_WRITE_DATA open under the caller token and closes it without writing. Sharing violations, unresolved paths, reparse points, unavailable metadata, and changes between probes remain Unknown; a successful open is a potential exposure, not proof of code execution.'
             'The scan does not enumerate every Windows securable object type, session, namespace, or remote endpoint.'
         )
     }

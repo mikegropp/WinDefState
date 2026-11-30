@@ -2,7 +2,7 @@
 
 `WinDefState.Hunt.ps1` is a separate, read-only local security exposure scan.
 It produces a versioned JSON report of exact DACL states, selected current-user
-service-control rights, and coverage. It does
+service-control and service-image write rights, and coverage. It does
 not change the environment baseline or the protection-state restore journal.
 Keep `WinDefState.Hunt.Native.cs` beside the script; Windows PowerShell compiles
 this source in memory with `Add-Type` when the scan starts.
@@ -30,6 +30,19 @@ The check only opens and closes service handles; it does not change services:
 .\WinDefState.Hunt.ps1 -Category ServiceControl -OutputPath .\service-rights.json
 ```
 
+To check whether that same standard-user token can open a configured
+LocalSystem service executable with the exact `FILE_WRITE_DATA` right:
+
+```powershell
+.\WinDefState.Hunt.ps1 -Category ServiceImageWrite -OutputPath .\service-images.json
+```
+
+This check only opens and closes file handles. It does not write to a file,
+start a service, or change service configuration. The report records the
+configured image path, service name and account, caller token, exact right,
+and coverage gaps. A successful handle open is a potential exposure that needs
+an impact check.
+
 To scan an application directory or registry subtree more deeply:
 
 ```powershell
@@ -43,13 +56,14 @@ empty-DACL observations to `Findings`; by default, only null and absent DACLs
 appear there. `-MaxErrorSamples` caps example errors, while counters retain the
 full number of failures. `-MaxObjectsPerCategory` and `-MaxDepth` bound the scan.
 `ServiceControl` is part of the default category set. With another caller
-context, its section is `NotApplicable` and records the reason.
+context, its section is `NotApplicable` and records the reason. The same
+token rule applies to `ServiceImageWrite`. The Hunt report schema is version 3.
 
 For a concise console view:
 
 ```powershell
 $hunt = .\WinDefState.Hunt.ps1
-$hunt.Sections | Format-Table Id,Status,Candidates,Inspected,NullDacl,AbsentDacl,RightsAllowed,Unknown
+$hunt.Sections | Format-Table Id,Status,Candidates,Inspected,NullDacl,AbsentDacl,RightsAllowed,OutOfScope,Unknown
 $hunt.Findings | Format-Table ObjectType,Name,DaclState,AccessRight -Wrap
 ```
 
@@ -61,6 +75,7 @@ $hunt.Findings | Format-Table ObjectType,Name,DaclState,AccessRight -Wrap
 | Share | Local SMB shares in the level-502 scope from `NetShareEnum`, including each returned share security descriptor |
 | Service | SCM Win32 services from `Get-Service` and device-driver services from `ServiceController.GetDevices()`, deduplicated by service name; `QueryServiceObjectSecurity` |
 | ServiceControl | The same service/driver name families; exact `OpenServiceW` probes for `SERVICE_CHANGE_CONFIG`, `WRITE_DAC`, and `WRITE_OWNER`, plus `QueryServiceConfigW` metadata |
+| ServiceImageWrite | Returned service/driver names, filtered to auto/demand LocalSystem Win32 services; `QueryServiceConfigW` image and account, then an exact `CreateFileW(FILE_WRITE_DATA)` open/close of an unambiguous local EXE path |
 | File | Selected directories and files; `GetNamedSecurityInfo` |
 | Registry | Selected local key subtrees; `RegOpenKeyEx` and `GetSecurityInfo` |
 
@@ -116,6 +131,31 @@ service names with at least one unavailable right or configuration result.
 The exact service rights and configuration APIs are documented by Microsoft in
 [Service Security and Access Rights](https://learn.microsoft.com/en-us/windows/win32/services/service-security-and-access-rights)
 and [`QueryServiceConfigW`](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-queryserviceconfigw).
+
+`ServiceImageWrite` uses the same caller gate. It evaluates only configured
+LocalSystem Win32 service images with auto or demand start and an unambiguous
+absolute `.exe` path on a locally fixed volume. Quoted paths with arguments
+and unquoted paths without spaces are accepted. Unquoted paths with spaces,
+environment variables, network or device paths, other accounts, disabled
+services, drivers, service
+DLLs, and non-EXE actions are outside this exact file check. A local service
+with an unresolved image path remains `Unknown`; unrelated service types and
+accounts count as `OutOfScope`. An exact `FILE_WRITE_DATA` open that succeeds
+produces a potential-exposure finding. An access denial is `Denied`; sharing
+violations, non-fixed drives, a reparse point at the file or any ancestor,
+missing files, and other errors are `Unknown`.
+The service configuration is read again before a finding is emitted; changes
+between reads remain `Unknown`. This scan does not establish that a service can
+be started, that a binary replacement would execute, or that a security product
+would permit a write. File opens may be visible to file-system filters. The
+path is resolved in the caller's drive namespace, which can differ from the
+service account's namespace; verify the target image before assigning impact.
+An ancestor or file can change after the read-only checks, so path aliases and
+time-of-check races can still affect the eventual service target.
+The rights and service path semantics are documented by Microsoft in
+[`CreateFileW`](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew),
+[file access constants](https://learn.microsoft.com/en-us/windows/win32/fileio/file-access-rights-constants), and
+[`QUERY_SERVICE_CONFIGW`](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/ns-winsvc-query_service_configw).
 
 The pipe check connects and immediately closes a client handle without sending
 data. Servers may observe that connection. Only one available instance per
