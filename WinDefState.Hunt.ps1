@@ -365,6 +365,7 @@ function Get-WinDefStateHuntReport {
             'The scan is local, sequential, and non-atomic. Objects can disappear or change between enumeration and inspection.'
             'Only selected file and registry roots and depths are scanned. Reparse points are skipped; inaccessible and capped objects are reported as incomplete coverage.'
             'Pipe DACL inspection opens a READ_CONTROL client handle and may be visible to the pipe server. Busy or inaccessible pipes remain Unknown.'
+            'SCM enumeration can omit services hidden from the caller; Service Complete covers returned Win32 and device-driver names, not every possible service object.'
             'The scan does not enumerate every Windows securable object type, session, namespace, or remote endpoint.'
         )
     }

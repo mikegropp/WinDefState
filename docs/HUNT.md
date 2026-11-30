@@ -83,7 +83,9 @@ The pipe check connects and immediately closes a client handle without sending
 data. Servers may observe that connection. Only one available instance per
 pipe name is inspected; other instances can have different descriptors. Busy
 and inaccessible pipes remain `Unknown`. It does not scan remote pipe
-endpoints. The service descriptor API has an 8 KiB buffer limit; larger
+endpoints. SCM enumeration can omit services hidden from the caller, so
+`Service` status `Complete` covers returned Win32 and driver names, not every
+possible service object. The service descriptor API has an 8 KiB buffer limit; larger
 descriptors remain `Unknown`. Share level 502 omits shares in other scopes.
 Some built-in shares return a null *descriptor pointer* from `NetShareEnum`
 and `NetShareGetInfo`; this means the API did not supply a descriptor and is
