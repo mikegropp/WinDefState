@@ -217,9 +217,13 @@ function Invoke-HuntTaskActionWrite {
     }
     $report = $inventory.Report
     $sections = @($report.Sections | Where-Object Id -eq 'TaskActionInventory')
-    if ($report.ReportType -ne 'WinDefState.Hunt' -or [int]$report.SchemaVersion -ne 3 -or
+    $allSections = @($report.Sections)
+    $allCategories = @($report.Scope.Categories)
+    if ($report.ReportType -ne 'WinDefState.Hunt' -or [string]$report.SchemaVersion -cne '3' -or
         $report.ComputerName -ine $env:COMPUTERNAME -or $report.Caller.Sid -ne 'S-1-5-18' -or
-        $sections.Count -ne 1 -or $sections[0].Status -in @('Unavailable', 'NotApplicable')) {
+        $allCategories.Count -ne 1 -or $allCategories[0] -ne 'TaskActionInventory' -or
+        $allSections.Count -ne 1 -or $sections.Count -ne 1 -or
+        $sections[0].Status -notin @('Complete', 'Partial')) {
         Add-HuntError $Section $inventory.Path 'The protected JSON is not a same-host SYSTEM TaskActionInventory report.' -Enumeration -SampleLimit $SampleLimit
         $Section.Status = 'Unavailable'
         return
@@ -234,15 +238,31 @@ function Invoke-HuntTaskActionWrite {
         if (Stop-HuntAtLimit $Section $Limit) { break }
         $Section.Candidates++
         $Section.Enumerated++
-        if ($entry.PrincipalSid -ne 'S-1-5-18' -or [int]$entry.LogonType -ne 5 -or
-            -not [bool]$entry.Enabled -or [int]$entry.ActionIndex -lt 1 -or
+        try {
+            $logonType = [int]$entry.LogonType
+            $actionIndex = [int]$entry.ActionIndex
+        } catch {
+            Add-HuntError $Section ([string]$entry.TaskPath) 'Inventory action has invalid numeric fields.' -SampleLimit $SampleLimit
+            $Section.RightsUnknown++
+            continue
+        }
+        if ($entry.PrincipalSid -ne 'S-1-5-18' -or $logonType -ne 5 -or
+            $entry.Enabled -isnot [bool] -or -not $entry.Enabled -or
+            $actionIndex -lt 1 -or
             [string]::IsNullOrWhiteSpace($entry.TaskPath) -or
+            [string]$entry.TaskPath -notmatch '^\\' -or
             [string]$entry.TaskXmlSha256 -notmatch '^[0-9a-f]{64}$') {
             Add-HuntError $Section ([string]$entry.TaskPath) 'Inventory action has invalid identity or configuration fields.' -SampleLimit $SampleLimit
             $Section.RightsUnknown++
             continue
         }
-        $right = [WinDefState.Hunt.TaskActionFileProbe]::ProbeWriteData([string]$entry.ExecutablePath)
+        try {
+            $right = [WinDefState.Hunt.TaskActionFileProbe]::ProbeWriteData([string]$entry.ExecutablePath)
+        } catch {
+            Add-HuntError $Section ([string]$entry.TaskPath) $_.Exception.Message -SampleLimit $SampleLimit
+            $Section.RightsUnknown++
+            continue
+        }
         if ($right.State -eq 'Unknown') {
             Add-HuntError $Section ([string]$entry.TaskPath) $right.Reason -Code $right.ErrorCode -SampleLimit $SampleLimit
             $Section.RightsUnknown++
@@ -264,7 +284,7 @@ function Invoke-HuntTaskActionWrite {
             FindingType = 'SystemTaskActionFileWrite'
             ObjectType = 'TaskActionWrite'
             Name = [string]$entry.TaskPath
-            ActionIndex = [int]$entry.ActionIndex
+            ActionIndex = $actionIndex
             DaclState = $null
             Classification = 'PotentialExposure'
             AccessRight = 'FILE_WRITE_DATA'
