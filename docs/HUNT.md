@@ -70,6 +70,11 @@ Program Files (including x86 where present). Default registry roots are
 `HKCU:\SOFTWARE`. The default depth is two levels below each root. Reparse
 points are skipped to avoid following links into unrelated trees; the skipped
 count is reported. A custom root replaces the defaults for its category.
+
+`HKCU` means the current scan process's user hive. A SYSTEM run therefore scans
+SYSTEM's hive, not the hives of signed-in users. To inspect another user's
+already loaded hive, supply its SID under `HKU` as a custom registry root.
+
 The report's `Scope.ServiceKinds` records the Win32-service and device-driver
 families when either service category is selected.
 
