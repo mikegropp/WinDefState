@@ -16,16 +16,23 @@ Describe 'Release builder' {
             Should -Be (Get-Content -LiteralPath $second.ManifestPath -Raw)
 
         $manifestLines = @(Get-Content -LiteralPath $first.ManifestPath | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-        $manifestLines.Count | Should -Be 10
+        $publishedAssets = @(Get-ChildItem -LiteralPath $first.OutputPath -File |
+            Where-Object { $_.FullName -ne $first.ManifestPath })
+        $manifestLines.Count | Should -Be $publishedAssets.Count
+        $manifestNames = [Collections.Generic.List[string]]::new()
         foreach ($line in $manifestLines) {
             $match = [regex]::Match($line, '^([a-f0-9]{64})  (.+)$')
             $match.Success | Should -BeTrue
             $expectedHash = $match.Groups[1].Value
             $assetName = $match.Groups[2].Value
+            $manifestNames.Add($assetName)
             $assetPath = Join-Path $first.OutputPath $assetName
             $actualHash = (Get-FileHash -LiteralPath $assetPath -Algorithm SHA256).Hash.ToLowerInvariant()
             $actualHash | Should -Be $expectedHash
         }
+        $manifestDifference = @(Compare-Object -ReferenceObject @($publishedAssets.Name | Sort-Object) `
+            -DifferenceObject @($manifestNames | Sort-Object))
+        $manifestDifference.Count | Should -Be 0
 
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $archive = [IO.Compression.ZipFile]::OpenRead($first.ArchivePath)
