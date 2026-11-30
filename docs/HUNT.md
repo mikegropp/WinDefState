@@ -170,7 +170,9 @@ the same principal, action index, path, and XML hash. Even a confirmed write
 right does not prove a trigger will run, a binary will be replaced, or code
 will execute. Interpreter arguments, service DLLs, COM handlers, directory
 replacement, disabled tasks, and non-SYSTEM accounts are outside this first
-check. The inventory protection check is a point-in-time guard; path and ACL
+check. DOS drive mappings can differ between SYSTEM and the Medium caller;
+confirm that both contexts resolve the action to the same file before claiming
+impact. The inventory protection check is a point-in-time guard; path and ACL
 races remain possible.
 
 The pipe check connects and immediately closes a client handle without sending
