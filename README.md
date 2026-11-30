@@ -8,6 +8,7 @@ Capture a Windows environment before testing and compare it afterward.
 - JSON baselines, before/after comparisons, and HTML reports
 - A separate, bounded exposure scan for null and absent DACLs on local pipes,
   shares, services and drivers, files, and registry keys
+- Exact current-user service-control right checks from a standard-user Medium token
 
 ![WinDefState environment inventory](docs/inspection-dashboard.png)
 
@@ -113,13 +114,14 @@ the script:
 ```
 
 The hunt records exact null, absent, empty, and populated DACL states, plus
-access failures and scan limits. A finding is a lead for impact validation, not
-proof of an exploitable vulnerability. See the [Hunt guide](docs/HUNT.md).
+standard-user service-control grants, access failures, and scan limits. A
+finding is a lead for impact validation, not proof of an exploitable
+vulnerability. See the [Hunt guide](docs/HUNT.md).
 
 ## Documentation
 
 - [Inspection guide](docs/INSPECTION.md) — coverage, comparisons, and limitations
-- [Hunt guide](docs/HUNT.md) — DACL exposure scan, coverage, and limits
+- [Hunt guide](docs/HUNT.md) — DACL and service-control scans, coverage, and limits
 - [State reference](docs/STATE.md) — saved files, recovery, and provider caveats
 - [Development](docs/DEVELOPMENT.md) — tests and release builds
 - [Architecture](docs/ARCHITECTURE.md) — implementation and compatibility contracts

@@ -1,8 +1,9 @@
-// WinDefState.Hunt native security descriptor reads. No setter APIs are imported.
+// WinDefState.Hunt native descriptor reads and exact service handle probes. No setter APIs are imported.
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 
@@ -456,6 +457,262 @@ namespace WinDefState.Hunt
                     throw new InvalidOperationException("Share enumeration exceeded the 100-batch safety bound.");
             }
             return results.ToArray();
+        }
+    }
+
+    public sealed class HuntCallerContext
+    {
+        public string Sid { get; set; }
+        public string Account { get; set; }
+        public string Integrity { get; set; }
+        public uint IntegrityRid { get; set; }
+        public string ElevationType { get; set; }
+        public bool IsAdministrator { get; set; }
+        public bool IsAppContainer { get; set; }
+        public bool IsServiceLogon { get; set; }
+        public bool IsStandardMediumUser { get; set; }
+
+        private const int TOKEN_ELEVATION_TYPE = 18;
+        private const int TOKEN_INTEGRITY_LEVEL = 25;
+        private const int TOKEN_IS_APP_CONTAINER = 29;
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetTokenInformation(
+            IntPtr token, int informationClass, IntPtr buffer, int length, out int needed);
+
+        [DllImport("advapi32.dll")]
+        private static extern IntPtr GetSidSubAuthorityCount(IntPtr sid);
+
+        [DllImport("advapi32.dll")]
+        private static extern IntPtr GetSidSubAuthority(IntPtr sid, uint index);
+
+        private static IntPtr TokenInfo(IntPtr token, int informationClass, int maxLength)
+        {
+            int needed;
+            GetTokenInformation(token, informationClass, IntPtr.Zero, 0, out needed);
+            int code = Marshal.GetLastWin32Error();
+            if (code != 122 || needed <= 0 || needed > maxLength)
+                throw new Win32Exception(code == 0 ? 87 : code);
+            IntPtr buffer = Marshal.AllocHGlobal(needed);
+            try {
+                if (!GetTokenInformation(token, informationClass, buffer, needed, out needed))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                return buffer;
+            } catch {
+                Marshal.FreeHGlobal(buffer);
+                throw;
+            }
+        }
+
+        private static int TokenInt(IntPtr token, int informationClass)
+        {
+            IntPtr buffer = TokenInfo(token, informationClass, 16);
+            try { return Marshal.ReadInt32(buffer); }
+            finally { Marshal.FreeHGlobal(buffer); }
+        }
+
+        private static uint IntegrityValue(IntPtr token)
+        {
+            IntPtr buffer = TokenInfo(token, TOKEN_INTEGRITY_LEVEL, 256);
+            try {
+                IntPtr sid = Marshal.ReadIntPtr(buffer);
+                if (sid == IntPtr.Zero) throw new InvalidOperationException("Token has no integrity SID.");
+                IntPtr countPointer = GetSidSubAuthorityCount(sid);
+                if (countPointer == IntPtr.Zero)
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                byte count = Marshal.ReadByte(countPointer);
+                if (count == 0) throw new InvalidOperationException("Token integrity SID has no RID.");
+                IntPtr ridPointer = GetSidSubAuthority(sid, (uint)count - 1);
+                if (ridPointer == IntPtr.Zero)
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                return unchecked((uint)Marshal.ReadInt32(ridPointer));
+            } finally {
+                Marshal.FreeHGlobal(buffer);
+            }
+        }
+
+        public static HuntCallerContext Current()
+        {
+            using (WindowsIdentity identity = WindowsIdentity.GetCurrent()) {
+                if (identity == null || identity.User == null)
+                    throw new InvalidOperationException("Current Windows identity is unavailable.");
+                int elevation = TokenInt(identity.Token, TOKEN_ELEVATION_TYPE);
+                uint integrity = IntegrityValue(identity.Token);
+                bool serviceLogon = false;
+                if (identity.Groups == null)
+                    throw new InvalidOperationException("Current token groups are unavailable.");
+                foreach (IdentityReference group in identity.Groups) {
+                    SecurityIdentifier sid = group as SecurityIdentifier;
+                    if (sid != null && sid.Value == "S-1-5-6") serviceLogon = true;
+                }
+                bool admin = new WindowsPrincipal(identity).IsInRole(
+                    WindowsBuiltInRole.Administrator);
+                bool appContainer = TokenInt(identity.Token, TOKEN_IS_APP_CONTAINER) != 0;
+                string elevationName = elevation == 1 ? "Default" :
+                    elevation == 2 ? "Full" : elevation == 3 ? "Limited" : "Unknown";
+                string integrityName = integrity < 0x1000 ? "Untrusted" :
+                    integrity < 0x2000 ? "Low" : integrity < 0x3000 ? "Medium" :
+                    integrity < 0x4000 ? "High" : "System";
+                bool isSystem = identity.User.Value == "S-1-5-18";
+                return new HuntCallerContext {
+                    Sid = identity.User.Value,
+                    Account = identity.Name,
+                    Integrity = integrityName,
+                    IntegrityRid = integrity,
+                    ElevationType = elevationName,
+                    IsAdministrator = admin,
+                    IsAppContainer = appContainer,
+                    IsServiceLogon = serviceLogon,
+                    IsStandardMediumUser = integrityName == "Medium" &&
+                        elevation == 1 && !admin && !isSystem && !appContainer && !serviceLogon
+                };
+            }
+        }
+    }
+
+    public sealed class HuntRightResult
+    {
+        public string Name { get; set; }
+        public string State { get; set; }
+        public int ErrorCode { get; set; }
+    }
+
+    public sealed class HuntServiceRightResult
+    {
+        public string Name { get; set; }
+        public HuntRightResult[] Rights { get; set; }
+        public string MetadataState { get; set; }
+        public int MetadataErrorCode { get; set; }
+        public string StartName { get; set; }
+        public string BinaryPath { get; set; }
+        public uint? ServiceType { get; set; }
+        public uint? StartType { get; set; }
+    }
+
+    public sealed class HuntServiceRightScanner : IDisposable
+    {
+        private const uint SC_MANAGER_CONNECT = 0x0001;
+        private const uint SERVICE_QUERY_CONFIG = 0x0001;
+        private const uint SERVICE_CHANGE_CONFIG = 0x0002;
+        private const uint WRITE_DAC = 0x00040000;
+        private const uint WRITE_OWNER = 0x00080000;
+        private const int ERROR_ACCESS_DENIED = 5;
+        private const int ERROR_INSUFFICIENT_BUFFER = 122;
+        private IntPtr manager;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct QueryServiceConfig
+        {
+            public uint ServiceType;
+            public uint StartType;
+            public uint ErrorControl;
+            public IntPtr BinaryPath;
+            public IntPtr LoadOrderGroup;
+            public uint TagId;
+            public IntPtr Dependencies;
+            public IntPtr StartName;
+            public IntPtr DisplayName;
+        }
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true,
+            EntryPoint = "OpenSCManagerW")]
+        private static extern IntPtr OpenSCManager(string machine, string database, uint access);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true,
+            EntryPoint = "OpenServiceW")]
+        private static extern IntPtr OpenService(IntPtr manager, string name, uint access);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true,
+            EntryPoint = "QueryServiceConfigW")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool QueryServiceConfigNative(
+            IntPtr service, IntPtr buffer, uint bufferSize, out uint needed);
+
+        [DllImport("advapi32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CloseServiceHandle(IntPtr handle);
+
+        public HuntServiceRightScanner()
+        {
+            manager = OpenSCManager(null, null, SC_MANAGER_CONNECT);
+            if (manager == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+
+        private HuntRightResult ProbeRight(string name, string right, uint access)
+        {
+            IntPtr service = OpenService(manager, name, access);
+            if (service != IntPtr.Zero) {
+                CloseServiceHandle(service);
+                return new HuntRightResult { Name = right, State = "Allowed" };
+            }
+            int code = Marshal.GetLastWin32Error();
+            return new HuntRightResult {
+                Name = right, State = code == ERROR_ACCESS_DENIED ? "Denied" : "Unknown",
+                ErrorCode = code
+            };
+        }
+
+        private void ReadMetadata(string name, HuntServiceRightResult result)
+        {
+            IntPtr service = OpenService(manager, name, SERVICE_QUERY_CONFIG);
+            if (service == IntPtr.Zero) {
+                result.MetadataErrorCode = Marshal.GetLastWin32Error();
+                result.MetadataState = result.MetadataErrorCode == ERROR_ACCESS_DENIED ?
+                    "Denied" : "Unknown";
+                return;
+            }
+            try {
+                uint needed;
+                QueryServiceConfigNative(service, IntPtr.Zero, 0, out needed);
+                int code = Marshal.GetLastWin32Error();
+                if (code != ERROR_INSUFFICIENT_BUFFER || needed == 0 || needed > 8192) {
+                    result.MetadataState = "Unknown";
+                    result.MetadataErrorCode = code == 0 ? 87 : code;
+                    return;
+                }
+                IntPtr buffer = Marshal.AllocHGlobal(checked((int)needed));
+                try {
+                    if (!QueryServiceConfigNative(service, buffer, needed, out needed)) {
+                        result.MetadataState = "Unknown";
+                        result.MetadataErrorCode = Marshal.GetLastWin32Error();
+                        return;
+                    }
+                    var config = (QueryServiceConfig)Marshal.PtrToStructure(
+                        buffer, typeof(QueryServiceConfig));
+                    result.MetadataState = "Available";
+                    result.StartName = Marshal.PtrToStringUni(config.StartName);
+                    result.BinaryPath = Marshal.PtrToStringUni(config.BinaryPath);
+                    result.ServiceType = config.ServiceType;
+                    result.StartType = config.StartType;
+                } finally {
+                    Marshal.FreeHGlobal(buffer);
+                }
+            } finally {
+                CloseServiceHandle(service);
+            }
+        }
+
+        public HuntServiceRightResult Probe(string name)
+        {
+            if (manager == IntPtr.Zero) throw new ObjectDisposedException("HuntServiceRightScanner");
+            if (String.IsNullOrWhiteSpace(name)) throw new ArgumentException("Service name is empty.");
+            var result = new HuntServiceRightResult { Name = name };
+            result.Rights = new HuntRightResult[] {
+                ProbeRight(name, "SERVICE_CHANGE_CONFIG", SERVICE_CHANGE_CONFIG),
+                ProbeRight(name, "WRITE_DAC", WRITE_DAC),
+                ProbeRight(name, "WRITE_OWNER", WRITE_OWNER)
+            };
+            ReadMetadata(name, result);
+            return result;
+        }
+
+        public void Dispose()
+        {
+            if (manager != IntPtr.Zero) {
+                CloseServiceHandle(manager);
+                manager = IntPtr.Zero;
+            }
         }
     }
 }

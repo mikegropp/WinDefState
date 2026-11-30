@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#!
 .SYNOPSIS
-Find potentially unrestricted Windows objects by inspecting their DACLs.
+Find selected Windows DACL exposures and current-user service-control rights.
 .DESCRIPTION
 Read-only, bounded local scan. A null DACL and an absent DACL are distinct from
 an empty DACL; only the first two are reported as potential exposure. Findings
@@ -15,8 +15,8 @@ need an impact check in the relevant service or application context.
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Pipe', 'Share', 'Service', 'File', 'Registry')]
-    [string[]]$Category = @('Pipe', 'Share', 'Service', 'File', 'Registry'),
+    [ValidateSet('Pipe', 'Share', 'Service', 'ServiceControl', 'File', 'Registry')]
+    [string[]]$Category = @('Pipe', 'Share', 'Service', 'ServiceControl', 'File', 'Registry'),
     [string[]]$FileRoot = @(),
     [string[]]$RegistryRoot = @(),
     [ValidateRange(0, 64)][int]$MaxDepth = 2,
@@ -40,6 +40,10 @@ function Initialize-HuntNative {
         }
         Add-Type -Path $nativePath -ErrorAction Stop
     }
+    if (-not ('WinDefState.Hunt.HuntCallerContext' -as [type]) -or
+        -not ('WinDefState.Hunt.HuntServiceRightScanner' -as [type])) {
+        throw 'An older Hunt native helper is loaded. Start a fresh PowerShell session for this Hunt version.'
+    }
 }
 
 function New-HuntSection {
@@ -58,6 +62,10 @@ function New-HuntSection {
         EnumerationErrors = 0
         SkippedReparsePoints = 0
         LimitReached = $false
+        RightsAllowed = 0
+        RightsDenied = 0
+        RightsUnknown = 0
+        MetadataUnknown = 0
         Findings = [Collections.Generic.List[object]]::new()
         ErrorSamples = [Collections.Generic.List[object]]::new()
         Warnings = [Collections.Generic.List[string]]::new()
@@ -102,10 +110,12 @@ function Add-HuntResult {
             'Empty' { 'DACL present; zero ACEs (denies access).' }
         }
         $Section.Findings.Add([pscustomobject]@{
+            FindingType = 'DaclState'
             ObjectType = $Section.Id
             Name = [string]$Result.Name
             DaclState = [string]$Result.State
             Classification = if ($Result.State -eq 'Empty') { 'Observation' } else { 'PotentialExposure' }
+            AccessRight = $null
             Evidence = $evidence
         })
     }
@@ -251,16 +261,18 @@ function Invoke-HuntPipes {
     }
 }
 
+function Get-HuntServiceNames {
+    $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($service in @(Get-Service -ErrorAction Stop)) { $null = $names.Add($service.ServiceName) }
+    foreach ($device in @([System.ServiceProcess.ServiceController]::GetDevices())) {
+        $null = $names.Add($device.ServiceName)
+    }
+    @($names | Sort-Object)
+}
+
 function Invoke-HuntServices {
     param($Section, [int]$Limit, [int]$SampleLimit, [bool]$IncludeEmpty)
-    try {
-        $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-        foreach ($service in @(Get-Service -ErrorAction Stop)) { $null = $names.Add($service.ServiceName) }
-        foreach ($device in @([System.ServiceProcess.ServiceController]::GetDevices())) {
-            $null = $names.Add($device.ServiceName)
-        }
-        $services = @($names | Sort-Object)
-    }
+    try { $services = @(Get-HuntServiceNames) }
     catch {
         Add-HuntError $Section 'SCM services and drivers' $_.Exception.Message -Enumeration -SampleLimit $SampleLimit
         $Section.Status = 'Unavailable'
@@ -270,6 +282,110 @@ function Invoke-HuntServices {
         if (Stop-HuntAtLimit $Section $Limit) { break }
         $Section.Candidates++
         Add-HuntResult $Section ([WinDefState.Hunt.DaclProbe]::QueryService($name)) $SampleLimit $IncludeEmpty
+    }
+}
+
+function Get-HuntCallerContext {
+    try {
+        $native = [WinDefState.Hunt.HuntCallerContext]::Current()
+        [pscustomobject]@{
+            Sid = $native.Sid
+            Account = $native.Account
+            Integrity = $native.Integrity
+            IntegrityRid = $native.IntegrityRid
+            ElevationType = $native.ElevationType
+            IsAdministrator = $native.IsAdministrator
+            IsAppContainer = $native.IsAppContainer
+            IsServiceLogon = $native.IsServiceLogon
+            IsStandardMediumUser = $native.IsStandardMediumUser
+            Error = $null
+        }
+    } catch {
+        [pscustomobject]@{
+            Sid = $null; Account = $null; Integrity = 'Unknown'; IntegrityRid = $null
+            ElevationType = 'Unknown'; IsAdministrator = $null; IsAppContainer = $null
+            IsServiceLogon = $null; IsStandardMediumUser = $false
+            Error = $_.Exception.Message
+        }
+    }
+}
+
+function Invoke-HuntServiceControl {
+    param($Section, [int]$Limit, [int]$SampleLimit, $Caller)
+    if ($Caller.Error) {
+        Add-HuntError $Section 'Current token' $Caller.Error -Enumeration -SampleLimit $SampleLimit
+        $Section.Status = 'Unavailable'
+        return
+    }
+    if (-not $Caller.IsStandardMediumUser) {
+        $Section.Status = 'NotApplicable'
+        $Section.Warnings.Add('Run this check from a standard-user Medium token. Elevated, filtered-admin, service, AppContainer, and other token contexts are not scored as low-privilege findings.')
+        return
+    }
+    try { $services = @(Get-HuntServiceNames) }
+    catch {
+        Add-HuntError $Section 'SCM services and drivers' $_.Exception.Message -Enumeration -SampleLimit $SampleLimit
+        $Section.Status = 'Unavailable'
+        return
+    }
+    try { $scanner = [WinDefState.Hunt.HuntServiceRightScanner]::new() }
+    catch {
+        Add-HuntError $Section 'SCM connection' $_.Exception.Message -Enumeration -SampleLimit $SampleLimit
+        $Section.Status = 'Unavailable'
+        return
+    }
+    try {
+        foreach ($name in $services) {
+            if (Stop-HuntAtLimit $Section $Limit) { break }
+            $Section.Candidates++
+            try { $result = $scanner.Probe($name) }
+            catch {
+                Add-HuntError $Section $name $_.Exception.Message -SampleLimit $SampleLimit
+                continue
+            }
+            $Section.Enumerated++
+            $unknown = @($result.Rights | Where-Object State -eq 'Unknown')
+            $allowed = @($result.Rights | Where-Object State -eq 'Allowed')
+            $denied = @($result.Rights | Where-Object State -eq 'Denied')
+            $Section.RightsAllowed += $allowed.Count
+            $Section.RightsDenied += $denied.Count
+            $Section.RightsUnknown += $unknown.Count
+            if ($result.MetadataState -ne 'Available') { $Section.MetadataUnknown++ }
+            if ($unknown.Count -gt 0 -or $result.MetadataState -ne 'Available') {
+                $Section.Unknown++
+                $Section.Status = 'Partial'
+                if ($Section.ErrorSamples.Count -lt $SampleLimit) {
+                    $Section.ErrorSamples.Add([pscustomobject]@{
+                        Name = $name
+                        ErrorCode = if ($unknown.Count) { $unknown[0].ErrorCode } else { $result.MetadataErrorCode }
+                        Error = if ($unknown.Count) { 'At least one exact service right could not be tested.' } else { 'Service configuration metadata was unavailable.' }
+                    })
+                }
+            } else {
+                $Section.Inspected++
+            }
+            foreach ($right in $allowed) {
+                $Section.Findings.Add([pscustomobject]@{
+                    FindingType = 'ServiceControlRight'
+                    ObjectType = 'ServiceControl'
+                    Name = [string]$name
+                    DaclState = $null
+                    Classification = 'PotentialExposure'
+                    AccessRight = [string]$right.Name
+                    CallerSid = [string]$Caller.Sid
+                    CallerIntegrity = [string]$Caller.Integrity
+                    CallerElevationType = [string]$Caller.ElevationType
+                    ServiceAccount = $result.StartName
+                    BinaryPath = $result.BinaryPath
+                    ServiceType = $result.ServiceType
+                    StartType = $result.StartType
+                    MetadataState = $result.MetadataState
+                    Evidence = "OpenServiceW granted exactly $($right.Name) to the recorded Medium standard-user token; no service operation was attempted."
+                })
+            }
+        }
+    } finally {
+        $scanner.Dispose()
     }
 }
 
@@ -291,7 +407,7 @@ function Invoke-HuntShares {
 function Get-WinDefStateHuntReport {
     [CmdletBinding()]
     param(
-        [string[]]$Categories = @('Pipe', 'Share', 'Service', 'File', 'Registry'),
+        [string[]]$Categories = @('Pipe', 'Share', 'Service', 'ServiceControl', 'File', 'Registry'),
         [string[]]$FileRoots = @(), [string[]]$RegistryRoots = @(),
         [int]$DepthLimit = 2, [int]$ObjectLimit = 20000,
         [int]$ErrorSampleLimit = 30, [bool]$IncludeEmpty = $false
@@ -313,14 +429,16 @@ function Get-WinDefStateHuntReport {
         $RegistryRoots = @('HKLM:\SOFTWARE', 'HKLM:\SYSTEM\CurrentControlSet\Services', 'HKCU:\SOFTWARE')
     }
     $started = (Get-Date).ToUniversalTime().ToString('o')
+    $caller = Get-HuntCallerContext
     $sections = [Collections.Generic.List[object]]::new()
-    foreach ($kind in @('Pipe', 'Share', 'Service', 'File', 'Registry')) {
+    foreach ($kind in @('Pipe', 'Share', 'Service', 'ServiceControl', 'File', 'Registry')) {
         if ($kind -notin $Categories) { continue }
         $section = New-HuntSection $kind
         switch ($kind) {
             'Pipe' { Invoke-HuntPipes $section $ObjectLimit $ErrorSampleLimit $IncludeEmpty }
             'Share' { Invoke-HuntShares $section $ObjectLimit $ErrorSampleLimit $IncludeEmpty }
             'Service' { Invoke-HuntServices $section $ObjectLimit $ErrorSampleLimit $IncludeEmpty }
+            'ServiceControl' { Invoke-HuntServiceControl $section $ObjectLimit $ErrorSampleLimit $caller }
             'File' { Invoke-HuntFiles $section $FileRoots $DepthLimit $ObjectLimit $ErrorSampleLimit $IncludeEmpty }
             'Registry' { Invoke-HuntRegistry $section $RegistryRoots $DepthLimit $ObjectLimit $ErrorSampleLimit $IncludeEmpty }
         }
@@ -332,6 +450,10 @@ function Get-WinDefStateHuntReport {
             Unknown = $section.Unknown; EnumerationErrors = $section.EnumerationErrors
             SkippedReparsePoints = $section.SkippedReparsePoints
             LimitReached = $section.LimitReached
+            RightsAllowed = $section.RightsAllowed
+            RightsDenied = $section.RightsDenied
+            RightsUnknown = $section.RightsUnknown
+            MetadataUnknown = $section.MetadataUnknown
             Findings = @($section.Findings.ToArray())
             ErrorSamples = @($section.ErrorSamples.ToArray())
             Warnings = @($section.Warnings.ToArray())
@@ -340,17 +462,19 @@ function Get-WinDefStateHuntReport {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = [Security.Principal.WindowsPrincipal]::new($identity)
     [pscustomobject]@{
-        SchemaVersion = 1
+        SchemaVersion = 2
         ReportType = 'WinDefState.Hunt'
         ComputerName = $env:COMPUTERNAME
         StartedAtUtc = $started
         CompletedAtUtc = (Get-Date).ToUniversalTime().ToString('o')
         Elevated = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        Caller = $caller
         Scope = [pscustomobject]@{
             Categories = @($Categories)
             FileRoots = if ('File' -in $Categories) { @($FileRoots) } else { @() }
             RegistryRoots = if ('Registry' -in $Categories) { @($RegistryRoots) } else { @() }
-            ServiceKinds = if ('Service' -in $Categories) { @('Win32Service', 'DeviceDriver') } else { @() }
+            ServiceKinds = if ('Service' -in $Categories -or 'ServiceControl' -in $Categories) { @('Win32Service', 'DeviceDriver') } else { @() }
+            ServiceControlRights = if ('ServiceControl' -in $Categories) { @('SERVICE_CHANGE_CONFIG', 'WRITE_DAC', 'WRITE_OWNER') } else { @() }
             MaxDepth = $DepthLimit
             MaxObjectsPerCategory = $ObjectLimit
             IncludesEmptyDaclObservations = $IncludeEmpty
@@ -366,6 +490,8 @@ function Get-WinDefStateHuntReport {
             'Only selected file and registry roots and depths are scanned. Reparse points are skipped; inaccessible and capped objects are reported as incomplete coverage.'
             'Pipe DACL inspection opens a READ_CONTROL client handle and may be visible to the pipe server. Busy or inaccessible pipes remain Unknown.'
             'SCM enumeration can omit services hidden from the caller; Service Complete covers returned Win32 and device-driver names, not every possible service object.'
+            'ServiceControl only scores exact OpenServiceW rights from a Medium standard-user token. A granted right is a potential exposure, not proof that a service can be changed, started, or exploited.'
+            'ServiceControl uses separate exact-right handle opens. A service can change between probes; unavailable configuration or rights remain Unknown.'
             'The scan does not enumerate every Windows securable object type, session, namespace, or remote endpoint.'
         )
     }

@@ -212,6 +212,50 @@ public sealed class WinDefStateHuntTestDescriptor : IDisposable
         $section.Enumerated | Should -Be $names.Count
     }
 
+    It 'reads a real service configuration and tests exact handle rights without changing the service' {
+        $caller = [WinDefState.Hunt.HuntCallerContext]::Current()
+        $caller.Sid | Should -Be ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+        $caller.IntegrityRid | Should -BeGreaterThan 0
+        $caller.ElevationType | Should -BeIn @('Default', 'Full', 'Limited')
+
+        $scanner = [WinDefState.Hunt.HuntServiceRightScanner]::new()
+        try { $probe = $scanner.Probe('EventLog') }
+        finally { $scanner.Dispose() }
+        $probe.Name | Should -Be 'EventLog'
+        @($probe.Rights).Count | Should -Be 3
+        (@($probe.Rights | ForEach-Object Name) -join ',') | Should -Be 'SERVICE_CHANGE_CONFIG,WRITE_DAC,WRITE_OWNER'
+        @($probe.Rights | Where-Object { $_.State -notin @('Allowed', 'Denied') }).Count | Should -Be 0
+        $probe.MetadataState | Should -Be 'Available'
+        $probe.BinaryPath | Should -Not -BeNullOrEmpty
+    }
+
+    It 'keeps a disappearing service unknown instead of treating it as denied' {
+        $name = 'WDSHuntMissing-' + [Guid]::NewGuid().ToString('N')
+        $scanner = [WinDefState.Hunt.HuntServiceRightScanner]::new()
+        try { $probe = $scanner.Probe($name) }
+        finally { $scanner.Dispose() }
+
+        @($probe.Rights | Where-Object State -ne 'Unknown').Count | Should -Be 0
+        @($probe.Rights | Where-Object ErrorCode -ne 1060).Count | Should -Be 0
+        $probe.MetadataState | Should -Be 'Unknown'
+        $probe.MetadataErrorCode | Should -Be 1060
+    }
+
+    It 'marks the service-right scan not applicable for a nonstandard caller token' {
+        $caller = Get-HuntCallerContext
+        $section = New-HuntSection ServiceControl
+        Invoke-HuntServiceControl -Section $section -Limit 2 -SampleLimit 5 -Caller $caller
+
+        if ($caller.IsStandardMediumUser) {
+            $section.Candidates | Should -Be 2
+            $section.Enumerated | Should -Be 2
+        } else {
+            $section.Status | Should -Be 'NotApplicable'
+            $section.Candidates | Should -Be 0
+            $section.Findings.Count | Should -Be 0
+        }
+    }
+
     It 'stops file traversal at the candidate cap and reports partial coverage' {
         $root = Join-Path $TestDrive 'hunt-budget'
         $null = [IO.Directory]::CreateDirectory($root)

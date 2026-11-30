@@ -1,13 +1,16 @@
 # WinDefState Hunt
 
 `WinDefState.Hunt.ps1` is a separate, read-only local security exposure scan.
-It produces a versioned JSON report of exact DACL states and coverage. It does
+It produces a versioned JSON report of exact DACL states, selected current-user
+service-control rights, and coverage. It does
 not change the environment baseline or the protection-state restore journal.
 Keep `WinDefState.Hunt.Native.cs` beside the script; Windows PowerShell compiles
 this source in memory with `Add-Type` when the scan starts.
 
-Run in native 64-bit Windows PowerShell 5.1. Elevation improves coverage, but the
-report records access failures instead of treating them as safe objects.
+Run in native 64-bit Windows PowerShell 5.1. Elevation improves DACL coverage,
+but the service-control check needs a standard-user Medium token. Use separate
+runs for those views. The report records access failures instead of treating
+them as safe objects.
 
 ```powershell
 .\WinDefState.Hunt.ps1 -OutputPath .\hunt.json
@@ -17,6 +20,14 @@ To focus on IPC objects:
 
 ```powershell
 .\WinDefState.Hunt.ps1 -Category Pipe,Share,Service -OutputPath .\ipc-hunt.json
+```
+
+For service-control rights, run from a standard-user Medium session. An
+elevated or UAC-filtered administrator token is not scored as a standard user.
+The check only opens and closes service handles; it does not change services:
+
+```powershell
+.\WinDefState.Hunt.ps1 -Category ServiceControl -OutputPath .\service-rights.json
 ```
 
 To scan an application directory or registry subtree more deeply:
@@ -31,13 +42,15 @@ UTF-8 JSON and refuses to overwrite an existing file. `-IncludeEmptyDacl` adds
 empty-DACL observations to `Findings`; by default, only null and absent DACLs
 appear there. `-MaxErrorSamples` caps example errors, while counters retain the
 full number of failures. `-MaxObjectsPerCategory` and `-MaxDepth` bound the scan.
+`ServiceControl` is part of the default category set. With another caller
+context, its section is `NotApplicable` and records the reason.
 
 For a concise console view:
 
 ```powershell
 $hunt = .\WinDefState.Hunt.ps1
-$hunt.Sections | Format-Table Id,Status,Candidates,Inspected,NullDacl,AbsentDacl,Unknown
-$hunt.Findings | Format-Table ObjectType,Name,DaclState -Wrap
+$hunt.Sections | Format-Table Id,Status,Candidates,Inspected,NullDacl,AbsentDacl,RightsAllowed,Unknown
+$hunt.Findings | Format-Table ObjectType,Name,DaclState,AccessRight -Wrap
 ```
 
 ## What it checks
@@ -47,6 +60,7 @@ $hunt.Findings | Format-Table ObjectType,Name,DaclState -Wrap
 | Pipe | Current names from NPFS `NtQueryDirectoryFile`; one `READ_CONTROL` client open and `GetSecurityInfo` per name |
 | Share | Local SMB shares in the level-502 scope from `NetShareEnum`, including each returned share security descriptor |
 | Service | SCM Win32 services from `Get-Service` and device-driver services from `ServiceController.GetDevices()`, deduplicated by service name; `QueryServiceObjectSecurity` |
+| ServiceControl | The same service/driver name families; exact `OpenServiceW` probes for `SERVICE_CHANGE_CONFIG`, `WRITE_DAC`, and `WRITE_OWNER`, plus `QueryServiceConfigW` metadata |
 | File | Selected directories and files; `GetNamedSecurityInfo` |
 | Registry | Selected local key subtrees; `RegOpenKeyEx` and `GetSecurityInfo` |
 
@@ -57,7 +71,7 @@ Program Files (including x86 where present). Default registry roots are
 points are skipped to avoid following links into unrelated trees; the skipped
 count is reported. A custom root replaces the defaults for its category.
 The report's `Scope.ServiceKinds` records the Win32-service and device-driver
-families when the Service category is selected.
+families when either service category is selected.
 
 ## Interpreting the result
 
@@ -79,12 +93,31 @@ an access failure or cap is `Partial`; a failed top-level enumeration is
 privilege escalation. Confirm the owner process, service identity, callable
 operations, and effective access before reporting impact.
 
+`ServiceControl` records the caller SID, integrity, elevation type, and account
+in the report's `Caller` field. It runs only for a Medium nonadministrator
+token that is not UAC-filtered, in an AppContainer, or a service logon. A
+successful exact `OpenServiceW` handle open produces a `ServiceControlRight`
+potential-exposure finding. It includes the right and, when configuration is
+readable, the service account, binary path, type, and start mode. `Denied` is
+an expected negative result. Other native errors and unreadable configuration
+remain `Unknown`; they do not prove safety. A grant does not prove the service
+runs with higher privileges or can be started or changed in practice. The
+service and token can change between probes.
+For this section, `Enumerated` counts services tested and `Inspected` counts
+services whose three rights and configuration were all determined.
+`RightsAllowed`, `RightsDenied`, and `RightsUnknown` count individual exact
+rights; `MetadataUnknown` counts missing configuration reads. `Unknown` counts
+service names with at least one unavailable right or configuration result.
+The exact service rights and configuration APIs are documented by Microsoft in
+[Service Security and Access Rights](https://learn.microsoft.com/en-us/windows/win32/services/service-security-and-access-rights)
+and [`QueryServiceConfigW`](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-queryserviceconfigw).
+
 The pipe check connects and immediately closes a client handle without sending
 data. Servers may observe that connection. Only one available instance per
 pipe name is inspected; other instances can have different descriptors. Busy
 and inaccessible pipes remain `Unknown`. It does not scan remote pipe
 endpoints. SCM enumeration can omit services hidden from the caller, so
-`Service` status `Complete` covers returned Win32 and driver names, not every
+`Service` and `ServiceControl` status `Complete` cover returned Win32 and driver names, not every
 possible service object. The service descriptor API has an 8 KiB buffer limit; larger
 descriptors remain `Unknown`. Share level 502 omits shares in other scopes.
 Some built-in shares return a null *descriptor pointer* from `NetShareEnum`
