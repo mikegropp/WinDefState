@@ -30,7 +30,9 @@ The check only opens and closes service handles; it does not change services:
 .\WinDefState.Hunt.ps1 -Category ServiceControl -OutputPath .\service-rights.json
 ```
 
-To check whether that same standard-user token can open a configured
+The image check is opt-in because it opens each scoped service image with
+write-data intent, then closes the handle without writing. To check whether
+that same standard-user token can open a configured
 LocalSystem service executable with the exact `FILE_WRITE_DATA` right:
 
 ```powershell
@@ -55,9 +57,10 @@ UTF-8 JSON and refuses to overwrite an existing file. `-IncludeEmptyDacl` adds
 empty-DACL observations to `Findings`; by default, only null and absent DACLs
 appear there. `-MaxErrorSamples` caps example errors, while counters retain the
 full number of failures. `-MaxObjectsPerCategory` and `-MaxDepth` bound the scan.
-`ServiceControl` is part of the default category set. With another caller
-context, its section is `NotApplicable` and records the reason. The same
-token rule applies to `ServiceImageWrite`. The Hunt report schema is version 3.
+`ServiceControl` is part of the default category set; `ServiceImageWrite`
+requires an explicit `-Category` selection. With another caller context, either
+section is `NotApplicable` and records the reason. The Hunt report schema is
+version 3.
 
 For a concise console view:
 

@@ -115,9 +115,10 @@ the script:
 ```
 
 The hunt records exact null, absent, empty, and populated DACL states, plus
-standard-user service-control and service-image write grants, access failures,
-and scan limits. A finding is a lead for impact validation, not proof of an
-exploitable vulnerability. See the [Hunt guide](docs/HUNT.md).
+standard-user service-control grants, access failures, and scan limits. Its
+opt-in `ServiceImageWrite` category checks exact write-data access to scoped
+LocalSystem service images. A finding is a lead for impact validation, not proof
+of an exploitable vulnerability. See the [Hunt guide](docs/HUNT.md).
 
 ## Documentation
 

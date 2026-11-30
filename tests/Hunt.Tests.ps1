@@ -317,6 +317,28 @@ public sealed class WinDefStateHuntTestDescriptor : IDisposable
         }
     }
 
+    It 'keeps service-image write access opt-in at both entry points' {
+        $scriptPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'WinDefState.Hunt.ps1'
+        $tokens = $null
+        $parseErrors = $null
+        $scriptAst = [Management.Automation.Language.Parser]::ParseFile(
+            $scriptPath, [ref]$tokens, [ref]$parseErrors)
+        @($parseErrors).Count | Should -Be 0
+        $entryDefault = @($scriptAst.ParamBlock.Parameters | Where-Object {
+            $_.Name.VariablePath.UserPath -eq 'Category'
+        })[0].DefaultValue.SafeGetValue()
+        $functionAst = @($scriptAst.FindAll({ param($node)
+            $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+            $node.Name -eq 'Get-WinDefStateHuntReport'
+        }, $true))[0]
+        $functionDefault = @($functionAst.Body.ParamBlock.Parameters | Where-Object {
+            $_.Name.VariablePath.UserPath -eq 'Categories'
+        })[0].DefaultValue.SafeGetValue()
+        @($entryDefault) | Should -Not -Contain 'ServiceImageWrite'
+        @($functionDefault) | Should -Not -Contain 'ServiceImageWrite'
+        $scriptAst.Extent.Text | Should -Match "'ServiceImageWrite' \{ Invoke-HuntServiceImageWrite"
+    }
+
     It 'stops file traversal at the candidate cap and reports partial coverage' {
         $root = Join-Path $TestDrive 'hunt-budget'
         $null = [IO.Directory]::CreateDirectory($root)

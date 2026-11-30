@@ -16,7 +16,7 @@ need an impact check in the relevant service or application context.
 [CmdletBinding()]
 param(
     [ValidateSet('Pipe', 'Share', 'Service', 'ServiceControl', 'ServiceImageWrite', 'File', 'Registry')]
-    [string[]]$Category = @('Pipe', 'Share', 'Service', 'ServiceControl', 'ServiceImageWrite', 'File', 'Registry'),
+    [string[]]$Category = @('Pipe', 'Share', 'Service', 'ServiceControl', 'File', 'Registry'),
     [string[]]$FileRoot = @(),
     [string[]]$RegistryRoot = @(),
     [ValidateRange(0, 64)][int]$MaxDepth = 2,
@@ -533,7 +533,7 @@ function Invoke-HuntShares {
 function Get-WinDefStateHuntReport {
     [CmdletBinding()]
     param(
-        [string[]]$Categories = @('Pipe', 'Share', 'Service', 'ServiceControl', 'ServiceImageWrite', 'File', 'Registry'),
+        [string[]]$Categories = @('Pipe', 'Share', 'Service', 'ServiceControl', 'File', 'Registry'),
         [string[]]$FileRoots = @(), [string[]]$RegistryRoots = @(),
         [int]$DepthLimit = 2, [int]$ObjectLimit = 20000,
         [int]$ErrorSampleLimit = 30, [bool]$IncludeEmpty = $false
