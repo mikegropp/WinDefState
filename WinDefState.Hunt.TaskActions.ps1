@@ -177,10 +177,23 @@ function Get-HuntProtectedInventory {
     if ($protection.State -ne 'ProtectedAtProbe') {
         throw "Task inventory protection is unverified: $($protection.Reason) (Win32 $($protection.ErrorCode))."
     }
-    $file = [IO.FileInfo]::new($fullPath)
-    if ($file.Length -gt 8388608) { throw 'Task inventory exceeds the 8 MiB input limit.' }
-    $bytes = [IO.File]::ReadAllBytes($fullPath)
-    if ($bytes.Length -gt 8388608) { throw 'Task inventory exceeds the 8 MiB input limit.' }
+    $stream = [IO.File]::Open($fullPath, [IO.FileMode]::Open,
+        [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    $memory = [IO.MemoryStream]::new()
+    try {
+        if ($stream.Length -gt 8388608) { throw 'Task inventory exceeds the 8 MiB input limit.' }
+        $buffer = New-Object byte[] 65536
+        while (($count = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+            if ($memory.Length + $count -gt 8388608) {
+                throw 'Task inventory exceeds the 8 MiB input limit.'
+            }
+            $memory.Write($buffer, 0, $count)
+        }
+        $bytes = $memory.ToArray()
+    } finally {
+        $memory.Dispose()
+        $stream.Dispose()
+    }
     $sha = [Security.Cryptography.SHA256]::Create()
     try { $hash = ([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-', '').ToLowerInvariant() }
     finally { $sha.Dispose() }
