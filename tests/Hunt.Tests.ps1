@@ -10,6 +10,7 @@ Describe 'WinDefState Hunt DACL detection and scan bounds' -Skip:(-not $isWindow
 using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 
 public sealed class WinDefStateHuntTestDescriptor : IDisposable
 {
@@ -44,6 +45,20 @@ public sealed class WinDefStateHuntTestDescriptor : IDisposable
         string name, int objectType, uint securityInfo, IntPtr owner,
         IntPtr group, IntPtr dacl, IntPtr sacl);
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SecurityAttributes
+    {
+        public uint Length;
+        public IntPtr SecurityDescriptor;
+        [MarshalAs(UnmanagedType.Bool)] public bool InheritHandle;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, EntryPoint = "CreateNamedPipeW", SetLastError = true)]
+    private static extern SafeFileHandle CreateNamedPipe(
+        string name, uint openMode, uint pipeMode, uint maxInstances,
+        uint outBufferSize, uint inBufferSize, uint defaultTimeout,
+        ref SecurityAttributes attributes);
+
     private IntPtr acl;
     private IntPtr sid;
     public IntPtr Descriptor { get; private set; }
@@ -54,6 +69,23 @@ public sealed class WinDefStateHuntTestDescriptor : IDisposable
         uint code = SetNamedSecurityInfo(path, 1, 0x80000004u,
             IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
         if (code != 0) throw new Win32Exception(checked((int)code));
+    }
+
+    public static SafeFileHandle CreateNullDaclPipe(string path, IntPtr descriptor)
+    {
+        var attributes = new SecurityAttributes {
+            Length = checked((uint)Marshal.SizeOf(typeof(SecurityAttributes))),
+            SecurityDescriptor = descriptor,
+            InheritHandle = false
+        };
+        SafeFileHandle handle = CreateNamedPipe(path, 3, 0, 1, 4096, 4096, 0,
+            ref attributes);
+        if (handle.IsInvalid) {
+            int code = Marshal.GetLastWin32Error();
+            handle.Dispose();
+            throw new Win32Exception(code);
+        }
+        return handle;
     }
 
     public WinDefStateHuntTestDescriptor(string state)
@@ -133,6 +165,26 @@ public sealed class WinDefStateHuntTestDescriptor : IDisposable
         $finding = @($report.Findings | Where-Object Name -eq $path)[0]
         $finding.DaclState | Should -Be 'Null'
         $finding.Classification | Should -Be 'PotentialExposure'
+    }
+
+    It 'finds a disposable null-DACL named pipe through the live NPFS scan' {
+        $pipePath = '\\.\pipe\WDSHuntNull-' + [Guid]::NewGuid().ToString('N')
+        $fixture = [WinDefStateHuntTestDescriptor]::new('Null')
+        try {
+            $pipe = [WinDefStateHuntTestDescriptor]::CreateNullDaclPipe(
+                $pipePath, $fixture.Descriptor)
+            try {
+                $report = Get-WinDefStateHuntReport -Categories @('Pipe') `
+                    -ObjectLimit 1000 -ErrorSampleLimit 5
+                $finding = @($report.Findings | Where-Object Name -eq $pipePath)[0]
+                $finding.DaclState | Should -Be 'Null'
+                $finding.Classification | Should -Be 'PotentialExposure'
+            } finally {
+                $pipe.Dispose()
+            }
+        } finally {
+            $fixture.Dispose()
+        }
     }
 
     It 'stops file traversal at the candidate cap and reports partial coverage' {
