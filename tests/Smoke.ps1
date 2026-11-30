@@ -72,6 +72,14 @@ if ($huntParseErrors.Count -gt 0) {
 if (-not (Test-Path -LiteralPath $huntNativePath -PathType Leaf)) {
     throw 'The Hunt native helper is missing.'
 }
+$taskObjectPath = Join-Path $repositoryRoot 'WinDefState.Hunt.TaskObject.ps1'
+$taskObjectTokens = $null
+$taskObjectParseErrors = $null
+[void][System.Management.Automation.Language.Parser]::ParseFile(
+    $taskObjectPath, [ref]$taskObjectTokens, [ref]$taskObjectParseErrors)
+if ($taskObjectParseErrors.Count -gt 0) {
+    throw ($taskObjectParseErrors.Message -join [Environment]::NewLine)
+}
 $taskActionsPath = Join-Path $repositoryRoot 'WinDefState.Hunt.TaskActions.ps1'
 $taskActionsNativePath = Join-Path $repositoryRoot 'WinDefState.Hunt.TaskActions.Native.cs'
 $taskActionTokens = $null

@@ -16,7 +16,7 @@ need an impact check in the relevant service or application context.
 [CmdletBinding()]
 param(
     [ValidateSet('Pipe', 'Share', 'Service', 'ServiceControl', 'ServiceImageWrite',
-        'File', 'Registry', 'TaskActionInventory', 'TaskActionWrite')]
+        'File', 'Registry', 'TaskObject', 'TaskActionInventory', 'TaskActionWrite')]
     [string[]]$Category = @('Pipe', 'Share', 'Service', 'ServiceControl', 'File', 'Registry'),
     [string[]]$FileRoot = @(),
     [string[]]$RegistryRoot = @(),
@@ -73,6 +73,7 @@ function New-HuntSection {
         OutOfScope = 0
         TaskFoldersVisited = 0
         TaskInventorySha256 = $null
+        TaskObjects = [Collections.Generic.List[object]]::new()
         TaskActions = [Collections.Generic.List[object]]::new()
         Findings = [Collections.Generic.List[object]]::new()
         ErrorSamples = [Collections.Generic.List[object]]::new()
@@ -545,6 +546,16 @@ function Get-WinDefStateHuntReport {
         [string]$TaskInventoryPath = $null
     )
     Initialize-HuntNative
+    if ('TaskObject' -in $Categories) {
+        if (-not [WinDefState.Hunt.DaclProbe].GetMethod('ClassifySddl')) {
+            throw 'An older Hunt native helper is loaded. Start a fresh PowerShell session for TaskObject.'
+        }
+        $taskObjectScript = Join-Path $PSScriptRoot 'WinDefState.Hunt.TaskObject.ps1'
+        if (-not (Test-Path -LiteralPath $taskObjectScript -PathType Leaf)) {
+            throw "The Hunt task-object helper is missing: $taskObjectScript"
+        }
+        . $taskObjectScript
+    }
     if ('TaskActionInventory' -in $Categories -or 'TaskActionWrite' -in $Categories) {
         $taskScript = Join-Path $PSScriptRoot 'WinDefState.Hunt.TaskActions.ps1'
         if (-not (Test-Path -LiteralPath $taskScript -PathType Leaf)) {
@@ -572,7 +583,7 @@ function Get-WinDefStateHuntReport {
     $caller = Get-HuntCallerContext
     $sections = [Collections.Generic.List[object]]::new()
     foreach ($kind in @('Pipe', 'Share', 'Service', 'ServiceControl', 'ServiceImageWrite',
-            'File', 'Registry', 'TaskActionInventory', 'TaskActionWrite')) {
+            'File', 'Registry', 'TaskObject', 'TaskActionInventory', 'TaskActionWrite')) {
         if ($kind -notin $Categories) { continue }
         $section = New-HuntSection $kind
         switch ($kind) {
@@ -581,6 +592,7 @@ function Get-WinDefStateHuntReport {
             'Service' { Invoke-HuntServices $section $ObjectLimit $ErrorSampleLimit $IncludeEmpty }
             'ServiceControl' { Invoke-HuntServiceControl $section $ObjectLimit $ErrorSampleLimit $caller }
             'ServiceImageWrite' { Invoke-HuntServiceImageWrite $section $ObjectLimit $ErrorSampleLimit $caller }
+            'TaskObject' { Invoke-HuntTaskObjectInventory $section $ObjectLimit $ErrorSampleLimit $IncludeEmpty }
             'TaskActionInventory' { Invoke-HuntTaskActionInventory $section $ObjectLimit $ErrorSampleLimit $caller }
             'TaskActionWrite' { Invoke-HuntTaskActionWrite $section $ObjectLimit $ErrorSampleLimit $caller $TaskInventoryPath }
             'File' { Invoke-HuntFiles $section $FileRoots $DepthLimit $ObjectLimit $ErrorSampleLimit $IncludeEmpty }
@@ -601,6 +613,7 @@ function Get-WinDefStateHuntReport {
             OutOfScope = $section.OutOfScope
             TaskFoldersVisited = $section.TaskFoldersVisited
             TaskInventorySha256 = $section.TaskInventorySha256
+            TaskObjects = @($section.TaskObjects.ToArray())
             TaskActions = @($section.TaskActions.ToArray())
             Findings = @($section.Findings.ToArray())
             ErrorSamples = @($section.ErrorSamples.ToArray())
@@ -646,6 +659,8 @@ function Get-WinDefStateHuntReport {
             'ServiceImageWrite covers only unambiguous local EXE images configured for auto/demand LocalSystem Win32 services. It does not evaluate service DLLs, drivers, other accounts, disabled services, directory replacement, arguments, or ambiguous paths.'
             'ServiceImageWrite tests an exact FILE_WRITE_DATA open under the caller token and closes it without writing. Sharing violations, unresolved paths, reparse points, unavailable metadata, and changes between probes remain Unknown; a successful open is a potential exposure, not proof of code execution.'
             'TaskActionInventory enumerates returned local Scheduler tasks, hidden included, but caps, per-folder errors, and task DACLs can limit coverage. It records no action arguments.'
+            'TaskObject reads caller-visible Scheduler folder and task DACLs and task definition principal fields. A non-SYSTEM caller can silently miss protected objects; returned RunLevel is not proof of runtime identity or privilege.'
+            'TaskObject caps candidates and retained records, but Scheduler COM can materialize a whole folder collection or SDDL string before those limits. Malformed, unavailable, or over-limit descriptors remain Unknown. Effective rights are not measured.'
             'TaskActionInventory caps processed items and retained XML hashes; Scheduler COM may materialize a whole folder task collection or task XML before those limits apply.'
             'TaskActionWrite requires a protected SYSTEM-owned inventory and exact Medium-user FILE_WRITE_DATA open/close. Task registration and files can change between passes; recheck candidates before assigning impact.'
             'The scan does not enumerate every Windows securable object type, session, namespace, or remote endpoint.'

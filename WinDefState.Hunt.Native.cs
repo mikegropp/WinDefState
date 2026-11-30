@@ -40,6 +40,8 @@ namespace WinDefState.Hunt
         private const int ERROR_INSUFFICIENT_BUFFER = 122;
         private const int ERROR_MORE_DATA = 234;
         private const int ERROR_NO_MORE_ITEMS = 259;
+        private const int ERROR_INVALID_PARAMETER = 87;
+        private const int MAX_SDDL_LENGTH = 1048576;
         private const uint MAX_PREFERRED_LENGTH = 0xffffffff;
 
         [StructLayout(LayoutKind.Sequential)]
@@ -120,6 +122,12 @@ namespace WinDefState.Hunt
         [DllImport("advapi32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool IsValidSecurityDescriptor(IntPtr descriptor);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true,
+            EntryPoint = "ConvertStringSecurityDescriptorToSecurityDescriptorW")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool ConvertStringSecurityDescriptorToSecurityDescriptor(
+            string sddl, uint revision, out IntPtr descriptor, IntPtr descriptorSize);
 
         [DllImport("kernel32.dll")]
         private static extern IntPtr LocalFree(IntPtr memory);
@@ -215,6 +223,31 @@ namespace WinDefState.Hunt
                 Name = name, State = info.AceCount == 0 ? "Empty" : "Populated",
                 AceCount = checked((int)info.AceCount)
             };
+        }
+
+        // Task Scheduler returns SDDL, not a descriptor handle. Parse with the Windows
+        // security API and reuse the same DACL-present/pointer/ACE classifier.
+        public static DaclResult ClassifySddl(string name, string sddl)
+        {
+            if (sddl != null && sddl.Length > MAX_SDDL_LENGTH)
+                return new DaclResult { Name = name, State = "Unknown", AceCount = -1,
+                    ErrorCode = ERROR_INSUFFICIENT_BUFFER,
+                    Error = "Task Scheduler SDDL exceeds the 1 MiB character parsing limit." };
+            if (String.IsNullOrWhiteSpace(sddl) || sddl.IndexOf('\0') >= 0)
+                return DaclResult.Failure(name, ERROR_INVALID_PARAMETER);
+
+            IntPtr descriptor = IntPtr.Zero;
+            if (!ConvertStringSecurityDescriptorToSecurityDescriptor(
+                sddl, 1, out descriptor, IntPtr.Zero)) {
+                int code = Marshal.GetLastWin32Error();
+                if (descriptor != IntPtr.Zero) LocalFree(descriptor);
+                return DaclResult.Failure(name, code);
+            }
+            try {
+                return Classify(name, descriptor);
+            } finally {
+                if (descriptor != IntPtr.Zero) LocalFree(descriptor);
+            }
         }
 
         public static DaclResult QueryFile(string path)

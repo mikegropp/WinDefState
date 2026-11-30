@@ -36,9 +36,10 @@ environment and health scripts in the same directory. Tagged releases run the
 test gates before publishing.
 
 The Hunt entry point requires adjacent `WinDefState.Hunt.Native.cs`. Its opt-in
-task categories also require `WinDefState.Hunt.TaskActions.ps1` and
+`TaskObject` category also requires `WinDefState.Hunt.TaskObject.ps1`; the
+task-action categories require `WinDefState.Hunt.TaskActions.ps1` and
 `WinDefState.Hunt.TaskActions.Native.cs`. The release archive and loose assets
-include all four files. The native helpers can be compiled independently with a
+include all five files. The native helpers can be compiled independently with a
 C# compiler; Windows runtime checks are authoritative for P/Invoke calls and
 DACL and exact-right classifications.
 

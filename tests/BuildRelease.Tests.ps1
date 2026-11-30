@@ -38,6 +38,7 @@ Describe 'Release builder' {
             $entryNames | Should -Contain 'WinDefState-v1.2.3-test/WinDefState.Inspect.Gui.ps1'
             $entryNames | Should -Contain 'WinDefState-v1.2.3-test/WinDefState.Hunt.ps1'
             $entryNames | Should -Contain 'WinDefState-v1.2.3-test/WinDefState.Hunt.Native.cs'
+            $entryNames | Should -Contain 'WinDefState-v1.2.3-test/WinDefState.Hunt.TaskObject.ps1'
             $entryNames | Should -Contain 'WinDefState-v1.2.3-test/WinDefState.Hunt.TaskActions.ps1'
             $entryNames | Should -Contain 'WinDefState-v1.2.3-test/WinDefState.Hunt.TaskActions.Native.cs'
             $entryNames | Should -Contain 'WinDefState-v1.2.3-test/docs/INSPECTION.md'

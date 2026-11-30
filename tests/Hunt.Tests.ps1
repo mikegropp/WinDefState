@@ -4,6 +4,7 @@ Describe 'WinDefState Hunt DACL detection and scan bounds' -Skip:(-not $isWindow
     BeforeAll {
         . (Join-Path (Split-Path -Parent $PSScriptRoot) 'WinDefState.Hunt.ps1')
         Initialize-HuntNative
+        . (Join-Path (Split-Path -Parent $PSScriptRoot) 'WinDefState.Hunt.TaskObject.ps1')
 
         # These descriptors exist only in unmanaged test memory. No object ACL is changed.
         Add-Type -TypeDefinition @'
@@ -129,6 +130,56 @@ public sealed class WinDefStateHuntTestDescriptor : IDisposable
     }
 }
 '@ -ErrorAction Stop
+
+        function New-HuntFakeCollection {
+            param([object[]]$Items)
+            $collection = [pscustomobject]@{ Count = @($Items).Count; Items = @($Items) }
+            $collection | Add-Member -MemberType ScriptMethod -Name Item -Value {
+                param($Index) $this.Items[$Index - 1]
+            }
+            return $collection
+        }
+
+        function New-HuntFakeTask {
+            param([string]$Path, [string]$Sddl = 'D:(A;;GA;;;SY)',
+                $Principal = $null)
+            if ($null -eq $Principal) {
+                $Principal = [pscustomobject]@{
+                    UserId = 'S-1-5-18'; GroupId = ''; LogonType = 5; RunLevel = 1
+                }
+            }
+            $task = [pscustomobject]@{
+                Path = $Path; Sddl = $Sddl; Enabled = $true
+                Definition = [pscustomobject]@{ Principal = $Principal }
+            }
+            $task | Add-Member -MemberType ScriptMethod -Name GetSecurityDescriptor -Value {
+                param($SecurityInformation) $this.Sddl
+            }
+            return $task
+        }
+
+        function New-HuntFakeFolder {
+            param([string]$Path, [object[]]$Tasks = @(),
+                [object[]]$Folders = @(), [string]$Sddl = 'D:(A;;GA;;;SY)')
+            $folder = [pscustomobject]@{
+                Path = $Path; Sddl = $Sddl
+                TaskCollection = (New-HuntFakeCollection $Tasks)
+                FolderCollection = (New-HuntFakeCollection $Folders)
+                LastTaskFlags = $null
+            }
+            $folder | Add-Member -MemberType ScriptMethod -Name GetSecurityDescriptor -Value {
+                param($SecurityInformation) $this.Sddl
+            }
+            $folder | Add-Member -MemberType ScriptMethod -Name GetTasks -Value {
+                param($Flags)
+                $this.LastTaskFlags = $Flags
+                $this.TaskCollection
+            }
+            $folder | Add-Member -MemberType ScriptMethod -Name GetFolders -Value {
+                param($Flags) $this.FolderCollection
+            }
+            return $folder
+        }
     }
 
     It 'distinguishes absent, null, empty, and populated DACLs using Win32 descriptors' {
@@ -147,6 +198,86 @@ public sealed class WinDefStateHuntTestDescriptor : IDisposable
                 $fixture.Dispose()
             }
         }
+    }
+
+    It 'classifies Scheduler SDDL as absent, null, empty, populated, or unknown' -Tag TaskObject {
+        foreach ($case in @(
+            @{ Sddl = 'O:SY'; State = 'Absent' },
+            @{ Sddl = 'D:NO_ACCESS_CONTROL'; State = 'Null' },
+            @{ Sddl = 'D:'; State = 'Empty' },
+            @{ Sddl = 'D:(A;;GA;;;WD)'; State = 'Populated' },
+            @{ Sddl = 'not-sddl'; State = 'Unknown' },
+            @{ Sddl = ''; State = 'Unknown' }
+        )) {
+            $result = [WinDefState.Hunt.DaclProbe]::ClassifySddl('fixture', $case.Sddl)
+            $result.State | Should -Be $case.State
+        }
+        $large = [WinDefState.Hunt.DaclProbe]::ClassifySddl('fixture', ('x' * 1048577))
+        $large.State | Should -Be 'Unknown'
+        $large.Error | Should -Match 'limit'
+    }
+
+    It 'visits returned hidden tasks and nested folders without reading task actions' -Tag TaskObject {
+        $nestedTask = New-HuntFakeTask '\Nested\Child' 'D:'
+        $nested = New-HuntFakeFolder '\Nested' @($nestedTask)
+        $rootTask = New-HuntFakeTask '\Hidden' 'D:NO_ACCESS_CONTROL'
+        $root = New-HuntFakeFolder '\' @($rootTask) @($nested)
+        $section = New-HuntSection TaskObject
+        Invoke-HuntTaskObjectInventory $section 10 5 $false $root
+
+        $section.Status | Should -Be 'Complete'
+        $section.Candidates | Should -Be 4
+        $section.Enumerated | Should -Be 4
+        $section.TaskFoldersVisited | Should -Be 2
+        $section.TaskObjects.Count | Should -Be 4
+        $section.NullDacl | Should -Be 1
+        $section.EmptyDacl | Should -Be 1
+        $root.LastTaskFlags | Should -Be 1
+        $nested.LastTaskFlags | Should -Be 1
+        $task = @($section.TaskObjects | Where-Object Path -eq '\Hidden')[0]
+        $task.DefinitionPrincipalSid | Should -Be 'S-1-5-18'
+        $task.DefinitionRunLevel | Should -Be 1
+        $task.EffectiveRights | Should -Be 'NotMeasured'
+        $task.ExecutionIdentity | Should -Be 'NotVerified'
+        $task.PSObject.Properties.Name | Should -Not -Contain 'Actions'
+        $task.PSObject.Properties.Name | Should -Not -Contain 'Xml'
+    }
+
+    It 'caps Scheduler folder and task records and keeps metadata failure distinct from DACL failure' -Tag TaskObject {
+        $badPrincipal = New-HuntFakeTask '\BadPrincipal' 'D:(A;;GA;;;SY)'
+        $badPrincipal.Definition = $null
+        $badSddl = New-HuntFakeTask '\BadSddl' 'not-sddl'
+        $root = New-HuntFakeFolder '\' @($badPrincipal, $badSddl)
+        $section = New-HuntSection TaskObject
+        Invoke-HuntTaskObjectInventory $section 3 5 $false $root
+
+        $section.Candidates | Should -Be 3
+        $section.TaskObjects.Count | Should -Be 3
+        $section.MetadataUnknown | Should -Be 1
+        $section.Unknown | Should -Be 1
+        $section.LimitReached | Should -BeFalse
+
+        $more = New-HuntFakeTask '\Extra'
+        $bounded = New-HuntFakeFolder '\' @($badPrincipal, $badSddl, $more)
+        $limited = New-HuntSection TaskObject
+        Invoke-HuntTaskObjectInventory $limited 2 5 $false $bounded
+        $limited.Candidates | Should -Be 2
+        $limited.TaskObjects.Count | Should -Be 2
+        $limited.LimitReached | Should -BeTrue
+        $limited.Status | Should -Be 'Partial'
+
+        $children = @(
+            (New-HuntFakeFolder '\One'),
+            (New-HuntFakeFolder '\Two'),
+            (New-HuntFakeFolder '\Three')
+        )
+        $wide = New-HuntFakeFolder '\' @() $children
+        $frontier = New-HuntSection TaskObject
+        Invoke-HuntTaskObjectInventory $frontier 3 5 $false $wide
+        $frontier.Candidates | Should -Be 3
+        $frontier.TaskObjects.Count | Should -Be 3
+        $frontier.TaskFoldersVisited | Should -Be 3
+        $frontier.LimitReached | Should -BeTrue
     }
 
     It 'reports a disposable file with a real null DACL as a potential exposure' {

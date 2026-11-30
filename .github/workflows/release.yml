@@ -55,6 +55,7 @@ jobs:
             '.\dist\WinDefState.Inspect.Gui.ps1'
             '.\dist\WinDefState.Hunt.ps1'
             '.\dist\WinDefState.Hunt.Native.cs'
+            '.\dist\WinDefState.Hunt.TaskObject.ps1'
             '.\dist\WinDefState.Hunt.TaskActions.ps1'
             '.\dist\WinDefState.Hunt.TaskActions.Native.cs'
             ".\dist\WinDefState-$tag.zip"

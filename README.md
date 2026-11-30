@@ -108,7 +108,8 @@ Compare the saved files:
 ```
 
 Run the separate vulnerability hunt. Keep `WinDefState.Hunt.Native.cs` next to
-the script. The opt-in task-action checks also need
+the script. The opt-in `TaskObject` check also needs
+`WinDefState.Hunt.TaskObject.ps1`; the task-action checks need
 `WinDefState.Hunt.TaskActions.ps1` and
 `WinDefState.Hunt.TaskActions.Native.cs` beside it:
 
@@ -119,7 +120,9 @@ the script. The opt-in task-action checks also need
 The hunt records exact null, absent, empty, and populated DACL states, plus
 standard-user service-control grants, access failures, and scan limits. Its
 opt-in `ServiceImageWrite` category checks exact write-data access to scoped
-LocalSystem service images. Its separate task-action views inventory LocalSystem
+LocalSystem service images. `TaskObject` inventories returned Scheduler task and
+folder DACL states with definition principal metadata. Its separate task-action
+views inventory LocalSystem
 Exec paths as SYSTEM and test exact file-content write access from a standard
 Medium token. A finding is a lead for impact validation, not proof of an
 exploitable vulnerability. See the [Hunt guide](docs/HUNT.md).

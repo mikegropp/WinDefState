@@ -5,8 +5,9 @@ It produces a versioned JSON report of exact DACL states, selected current-user
 service and task-action file rights, and coverage. It does
 not change the environment baseline or the protection-state restore journal.
 Keep `WinDefState.Hunt.Native.cs` beside the script; Windows PowerShell compiles
-this source in memory with `Add-Type` when the scan starts. The optional task
-categories also require `WinDefState.Hunt.TaskActions.ps1` and
+this source in memory with `Add-Type` when the scan starts. `TaskObject` also
+requires `WinDefState.Hunt.TaskObject.ps1`. The task-action categories require
+`WinDefState.Hunt.TaskActions.ps1` and
 `WinDefState.Hunt.TaskActions.Native.cs` beside it.
 
 Run in native 64-bit Windows PowerShell 5.1. Elevation improves DACL coverage,
@@ -62,6 +63,14 @@ the protected destination during your own lab setup. It refuses to overwrite an
 existing report. The second command rejects a user-owned or writable inventory
 instead of treating its task-to-file associations as trusted.
 
+To inventory Task Scheduler folder and registered-task object DACLs, including
+returned hidden and nested tasks, use the opt-in `TaskObject` category. It works
+under the current token; a LocalSystem run usually sees more objects:
+
+```powershell
+.\WinDefState.Hunt.ps1 -Category TaskObject -MaxObjectsPerCategory 20000 -OutputPath .\task-objects.json
+```
+
 To scan an application directory or registry subtree more deeply:
 
 ```powershell
@@ -75,10 +84,10 @@ empty-DACL observations to `Findings`; by default, only null and absent DACLs
 appear there. `-MaxErrorSamples` caps example errors, while counters retain the
 full number of failures. `-MaxObjectsPerCategory` and `-MaxDepth` bound the scan.
 `ServiceControl` is part of the default category set. `ServiceImageWrite` and
-both task categories are opt-in. The task categories require different caller
-contexts and a protected inventory handoff. With another caller context, their
-sections are `NotApplicable` and record the reason. The Hunt report schema is
-version 3.
+all task categories are opt-in. `TaskObject` uses the current caller's Scheduler
+view. The task-action categories require different caller contexts and a
+protected inventory handoff. With another caller context, their sections are
+`NotApplicable` and record the reason. The Hunt report schema is version 3.
 
 For a concise console view:
 
@@ -97,6 +106,7 @@ $hunt.Findings | Format-Table ObjectType,Name,DaclState,AccessRight -Wrap
 | Service | SCM Win32 services from `Get-Service` and device-driver services from `ServiceController.GetDevices()`, deduplicated by service name; `QueryServiceObjectSecurity` |
 | ServiceControl | The same service/driver name families; exact `OpenServiceW` probes for `SERVICE_CHANGE_CONFIG`, `WRITE_DAC`, and `WRITE_OWNER`, plus `QueryServiceConfigW` metadata |
 | ServiceImageWrite | Returned service/driver names, filtered to auto/demand LocalSystem Win32 services; `QueryServiceConfigW` image and account, then an exact `CreateFileW(FILE_WRITE_DATA)` open/close of an unambiguous local EXE path |
+| TaskObject | Local Task Scheduler COM folders and registered tasks recursively; `GetTasks(1)` includes hidden tasks. Reads each returned object's DACL SDDL and task definition principal metadata, without XML or actions |
 | TaskActionInventory | Local Task Scheduler COM folders recursively; `GetTasks(1)` includes hidden tasks. Records only eligible, enabled LocalSystem Exec action paths and XML hashes, without arguments |
 | TaskActionWrite | Reads a protected same-host SYSTEM inventory; a genuine standard Medium user makes an exact `CreateFileW(FILE_WRITE_DATA)` open/close for each eligible action file |
 | File | Selected directories and files; `GetNamedSecurityInfo` |
@@ -179,6 +189,34 @@ The rights and service path semantics are documented by Microsoft in
 [`CreateFileW`](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew),
 [file access constants](https://learn.microsoft.com/en-us/windows/win32/fileio/file-access-rights-constants), and
 [`QUERY_SERVICE_CONFIGW`](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/ns-winsvc-query_service_configw).
+
+`TaskObject` walks the local Task Scheduler folders returned to the current
+caller. It requests hidden tasks with `GetTasks(1)`, descends into returned
+subfolders, and reads each folder and registered task with
+`GetSecurityDescriptor(DACL_SECURITY_INFORMATION)`. Windows converts the
+returned SDDL to a descriptor for the same DACL-state classifier used by the
+other Hunt categories. A failed COM read, empty/malformed SDDL, or SDDL over
+1 MiB characters is `Unknown`, never an inferred null or empty DACL. The
+report retains one `TaskObjects` entry per visited folder or task, with its
+path, DACL state, ACE count, and for tasks the returned definition principal
+user/group ID, resolved SID when available, logon type, run level, and enabled
+state. It retains no task XML, action path, arguments, or credentials. A
+principal metadata failure increments `MetadataUnknown` independently of the
+DACL `Unknown` counter.
+
+`Candidates` and retained records share the `MaxObjectsPerCategory` cap;
+`TaskFoldersVisited` records visited folders. `LimitReached`, COM enumeration
+errors, and unreadable data mark the section `Partial`. A `Complete` section
+means the caller-visible returned tree was consumed, not that all protected
+tasks on the machine were visible. Task Scheduler COM can materialize a whole
+collection or SDDL string before the cap; the cap does not bound that memory
+or call time. Effective access is `NotMeasured`, and execution identity is
+`NotVerified`. The principal fields are definition metadata: registration
+credentials can override a definition principal, and run level alone does not
+establish privileged execution. The category never runs or changes tasks.
+See Microsoft's [Scheduler folder descriptor API](https://learn.microsoft.com/en-us/windows/win32/api/taskschd/nf-taskschd-itaskfolder-getsecuritydescriptor),
+[registered-task descriptor API](https://learn.microsoft.com/en-us/windows/win32/api/taskschd/nf-taskschd-iregisteredtask-getsecuritydescriptor),
+and [task security contexts](https://learn.microsoft.com/en-us/windows/win32/taskschd/security-contexts-for-running-tasks).
 
 `TaskActionInventory` runs only as LocalSystem and processes at most
 `MaxObjectsPerCategory` tasks and the same number of folders. It includes hidden

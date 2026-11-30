@@ -83,6 +83,7 @@ $inspectionTargets = @($inspectionFiles | ForEach-Object { Join-Path $fullOutput
 $huntFiles = @(
     'WinDefState.Hunt.ps1'
     'WinDefState.Hunt.Native.cs'
+    'WinDefState.Hunt.TaskObject.ps1'
     'WinDefState.Hunt.TaskActions.ps1'
     'WinDefState.Hunt.TaskActions.Native.cs'
 )
